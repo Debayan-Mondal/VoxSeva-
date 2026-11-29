@@ -433,7 +433,13 @@ async def execute_form_action(state: VoxSevaAgentState) -> dict[str, Any]:
 
     if actions:
         res = await playwright_manager.interact_fields(svc, actions)
+        updated_schema = schema
+        if any(a["input_type"] in ("select", "radio") for a in actions) and not res.get("browser_unavailable"):
+            re_res = await playwright_manager.inspect_site(svc, re_inspect=True)
+            if re_res.get("fields"):
+                updated_schema = re_res["fields"]
         return {
+            "detected_schema": updated_schema,
             "latest_screenshot": res.get("latest_screenshot") or state.get("latest_screenshot"),
             "used_fallback": bool(res.get("used_fallback", state.get("used_fallback", False))),
             "tool_results": res.get("results", []),
