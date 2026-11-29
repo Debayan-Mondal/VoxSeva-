@@ -420,6 +420,15 @@ def process_user_message(raw_text: str, sites: dict[str, Any], lang_cfg: dict[st
         _respond(ans, lang_cfg, source=src)
         return
 
+    # Prevent mutating an already-submitted application
+    if app_sess["state"] == "Submitted":
+        _respond(
+            f"Your application {app_sess['application_id']} is already submitted (Ref: {app_sess.get('reference_number')}). "
+            "Click 'New Application' to start another one.",
+            lang_cfg,
+        )
+        return
+
     # Select and dynamically inspect portal if not selected yet
     if not app_sess["selected_service"]:
         detected_site = detect_service_from_text(raw_text, sites)
@@ -430,19 +439,29 @@ def process_user_message(raw_text: str, sites: dict[str, Any], lang_cfg: dict[st
             )
             return
 
-        app_sess["selected_service"] = detected_site
-        app_sess["state"] = "Collecting Information"
         inspect_res = _inspect_selected_portal(detected_site)
         if inspect_res.get("latest_screenshot"):
             st.session_state.last_screenshot = inspect_res["latest_screenshot"]
             st.session_state.used_fallback = bool(inspect_res.get("used_fallback", False))
 
         if inspect_res.get("security_blocked"):
+            app_sess["selected_service"] = detected_site
             app_sess["security_blocked"] = True
             app_sess["security_reason"] = inspect_res.get("security_reason")
             _respond(inspect_res.get("security_reason", "Portal requires manual completion."), lang_cfg)
             _save_to_history(app_sess, sites)
             return
+
+        if inspect_res.get("status") == "error" or not inspect_res.get("fields"):
+            err_detail = inspect_res.get("error", "No form fields detected yet.")
+            _respond(
+                f"Could not inspect the portal right now ({err_detail}). Please wait for the backend to be Ready and try again.",
+                lang_cfg,
+            )
+            return
+
+        app_sess["selected_service"] = detected_site
+        app_sess["state"] = "Collecting Information"
 
         fields = inspect_res.get("fields", [])
         app_sess["detected_schema"] = fields
@@ -735,9 +754,18 @@ def main() -> None:
                     edit_choice = ec1.selectbox("Edit Information (select a field to correct)", options=editable)
                     if ec2.button("Edit Selected Field", use_container_width=True):
                         app_sess["current_question_field"] = edit_choice
-                        app_sess["state"] = "Collecting Information"
                         app_sess["user_verbal_confirmed"] = False
-                        _respond(f"Sure, let's update {edit_choice.replace('_', ' ')}. Please provide the new value.", lang_cfg)
+                        edit_meta = next((f for f in app_sess["detected_schema"] if f["field_key"] == edit_choice), None)
+                        if edit_meta and edit_meta.get("sensitive"):
+                            app_sess["sensitive_data"].pop(edit_choice, None)
+                            app_sess["state"] = "Awaiting User Input"
+                            _respond(
+                                f"Sure, please enter your updated {edit_meta['label']} manually in the secure field below.",
+                                lang_cfg,
+                            )
+                        else:
+                            app_sess["state"] = "Collecting Information"
+                            _respond(f"Sure, let's update {edit_choice.replace('_', ' ')}. Please provide the new value.", lang_cfg)
                         st.rerun()
 
                 # Dual-Confirmation Gate: Verbal confirmation + Physical Confirm and Submit button
