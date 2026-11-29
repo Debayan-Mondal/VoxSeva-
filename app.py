@@ -742,7 +742,8 @@ def main() -> None:
 
                 # Dual-Confirmation Gate: Verbal confirmation + Physical Confirm and Submit button
                 verbal_icon = "✅" if app_sess["user_verbal_confirmed"] else "⏳"
-                st.write(f"{verbal_icon} **Verbal Confirmation:** {'Received' if app_sess['user_verbal_confirmed'] else 'Say or type \"Yes, submit\" first'}")
+                verbal_status = "Received" if app_sess["user_verbal_confirmed"] else 'Say or type "Yes, submit" first'
+                st.write(f"{verbal_icon} **Verbal Confirmation:** {verbal_status}")
 
                 if app_sess["state"] == "Submitted":
                     st.success(f"✅ Submitted! Reference Number: `{app_sess['reference_number']}` (Simulated Demo Portal)")
