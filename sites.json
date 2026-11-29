@@ -1,0 +1,23 @@
+{
+  "pension_portal": {
+    "name": "Old Age Pension (DemoQA)",
+    "url": "https://demoqa.com/automation-practice-form",
+    "keywords": ["pension", "old age", "पेंशन", "বার্ধক্য ভাতা", "pension chahiye"],
+    "field_map": {
+      "first_name": "#firstName",
+      "last_name": "#lastName",
+      "email": "#userEmail",
+      "mobile": "#userNumber"
+    }
+  },
+  "grievance_portal": {
+    "name": "Civic Grievance (DemoQA Text Box)",
+    "url": "https://demoqa.com/text-box",
+    "keywords": ["complaint", "grievance", "streetlight", "garbage", "शिकायत", "অভিযোগ"],
+    "field_map": {
+      "full_name": "#userName",
+      "email": "#userEmail",
+      "current_address": "#currentAddress"
+    }
+  }
+}
