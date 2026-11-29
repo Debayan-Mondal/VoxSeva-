@@ -4,7 +4,7 @@ import hashlib
 import io
 import json
 import os
-import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -18,104 +18,100 @@ try:
 except Exception:
     pass
 
+from assistant import (
+    SENSITIVE_WHY_EXPLANATIONS,
+    answer_user_question,
+    detect_control_command,
+    detect_correction_intent,
+    detect_service_from_text,
+    extract_non_sensitive_entities,
+    is_question_or_info_request,
+    mask_sensitive_value,
+    redact_sensitive_from_text,
+    validate_sensitive_value,
+)
+
 SITES_PATH = Path(__file__).with_name("sites.json")
 BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip() or "gemini-2.0-flash"
-MAX_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MB cap to prevent memory/disk bloat
+MAX_AUDIO_BYTES = 10 * 1024 * 1024
 
-CRITICAL_FIELDS = {"first_name", "last_name", "full_name", "mobile", "email"}
+APP_STATES = (
+    "Started",
+    "Collecting Information",
+    "Awaiting User Input",
+    "Ready for Review",
+    "Awaiting Confirmation",
+    "Submitting",
+    "Submitted",
+    "Failed",
+)
 
 LANGUAGES: dict[str, dict[str, Any]] = {
     "English": {
         "code": "en",
         "edge_voice": "en-IN-NeerjaNeural",
         "gtts_lang": "en",
-        "whisper_lang": "en",
         "portals_heading": "Connected Portals",
         "language_label": "Choose Language",
         "yellow_box_title": "Live Agentic Browser View (Yellow Box)",
-        "yellow_box_empty": "Speak or type a request below. VoxSeva will open the portal, fill the form fields, and show the live browser screenshot here.",
-        "mic_label": "Speak your request (Hindi / Bengali / English)",
-        "demo_mode_label": "Demo Mode (Type your request if mic/STT is unavailable)",
-        "demo_placeholder": "e.g. Mujhe pension chahiye, mera naam Rahul Sharma hai, mobile 9876543210",
-        "send_btn": "Process Request",
-        "reset_btn": "Reset Browser",
-        "transcript_heading": "Live Transcript & Agent Reply",
-        "heard_label": "What VoxSeva Heard",
-        "reply_label": "Agent Reply",
-        "confirm_question": "Is this correct? Please confirm before I fill the form:",
-        "yes_btn": "Yes, Fill Form",
-        "no_btn": "No, Cancel",
-        "hints_heading": "Demo Hints",
-        "clarify": "I could not tell which government service you need. Please mention 'pension' or 'grievance / streetlight / complaint'.",
-        "cancelled": "Okay, I cancelled that action. Please speak or type your details again.",
-        "filled_ok": "I have filled the {site_name} form with your details. Please review the screenshot before submitting.",
-        "filled_err": "I tried to open {site_name}, but encountered an issue: {err}",
-        "key_notice": "GEMINI_API_KEY is not set — running with built-in multilingual regex/keyword extractor.",
-        "whisper_unavailable": "Voice STT is unavailable or offline — Demo Mode text input is active.",
+        "yellow_box_empty": "Start by speaking or typing which service you need (e.g. Old Age Pension or Civic Grievance). VoxSeva will dynamically inspect the portal form and guide you step-by-step.",
+        "mic_label": "Push-to-Talk (Speak in English / हिन्दी / বাংলা)",
+        "chat_label": "Type your message (or switch seamlessly from voice)",
+        "chat_placeholder": "e.g. I want to apply for an old-age pension",
+        "send_btn": "Send",
+        "reset_btn": "New Application",
+        "transcript_heading": "Live Captions & Assistant",
+        "heard_label": "Live Captions (You)",
+        "reply_label": "VoxSeva Assistant",
+        "hints_heading": "Try Saying",
+        "key_notice": "GEMINI_API_KEY is not set — Level 1 (Local KB) and Level 2 (Website Retrieval) remain active.",
+        "stt_unavailable": "Voice STT is unavailable or offline — text input is active.",
     },
     "हिन्दी": {
         "code": "hi",
         "edge_voice": "hi-IN-SwaraNeural",
         "gtts_lang": "hi",
-        "whisper_lang": "hi",
         "portals_heading": "जुड़े हुए पोर्टल",
         "language_label": "भाषा चुनें",
         "yellow_box_title": "लाइव एजेंटिक ब्राउज़र दृश्य (येलो बॉक्स)",
-        "yellow_box_empty": "नीचे बोलें या टाइप करें। VoxSeva पोर्टल खोलेगा, फ़ॉर्म भरेगा और यहाँ स्क्रीनशॉट दिखाएगा।",
-        "mic_label": "अपनी बात बोलें (हिन्दी / বাংলা / English)",
-        "demo_mode_label": "डेमो मोड (माइक/Whisper उपलब्ध न हो तो यहाँ टाइप करें)",
-        "demo_placeholder": "जैसे: Mujhe pension chahiye, mera naam Rahul Sharma hai, mobile 9876543210",
-        "send_btn": "अनुरोध भेजें",
-        "reset_btn": "ब्राउज़र रीसेट करें",
-        "transcript_heading": "लाइव ट्रांसक्रिप्ट और एजेंट उत्तर",
-        "heard_label": "जो सुना गया",
-        "reply_label": "एजेंट का उत्तर",
-        "confirm_question": "क्या यह जानकारी सही है? फ़ॉर्म भरने से पहले पुष्टि करें:",
-        "yes_btn": "हाँ, फ़ॉर्म भरें",
-        "no_btn": "नहीं, रद्द करें",
-        "hints_heading": "डेमो उदाहरण",
-        "clarify": "मैं समझ नहीं पाया कि आपको कौन सी सेवा चाहिए। कृपया 'पेंशन' या 'शिकायत / स्ट्रीटलाइट' बताएं।",
-        "cancelled": "ठीक है, मैंने इसे रद्द कर दिया है। कृपया अपनी जानकारी दोबारा बोलें या लिखें।",
-        "filled_ok": "मैंने {site_name} फ़ॉर्म भर दिया है। कृपया जमा करने से पहले स्क्रीनशॉट जांच लें।",
-        "filled_err": "{site_name} खोलने में समस्या आई: {err}",
-        "key_notice": "GEMINI_API_KEY सेट नहीं है — अंतर्निहित बहुभाषी कीवर्ड/रेजेक्स मोड सक्रिय है।",
-        "whisper_unavailable": "Whisper STT उपलब्ध नहीं है — डेमो मोड टेक्स्ट इनपुट सक्रिय है।",
+        "yellow_box_empty": "बोलकर या लिखकर बताएं कि आपको कौन सी सेवा चाहिए। VoxSeva पोर्टल का फ़ॉर्म स्वतः जांचेगा और एक-एक प्रश्न पूछेगा।",
+        "mic_label": "पुश-टू-टॉक (हिन्दी / বাংলা / English में बोलें)",
+        "chat_label": "अपना संदेश लिखें",
+        "chat_placeholder": "जैसे: मुझे वृद्धावस्था पेंशन के लिए आवेदन करना है",
+        "send_btn": "भेजें",
+        "reset_btn": "नया आवेदन",
+        "transcript_heading": "लाइव कैप्शन और सहायक",
+        "heard_label": "लाइव कैप्शन (आप)",
+        "reply_label": "VoxSeva सहायक",
+        "hints_heading": "उदाहरण",
+        "key_notice": "GEMINI_API_KEY सेट नहीं है — लोकल नॉलेज बेस और वेबसाइट जानकारी सक्रिय है।",
+        "stt_unavailable": "वॉइस STT उपलब्ध नहीं है — टेक्स्ट इनपुट सक्रिय है।",
     },
     "বাংলা": {
         "code": "bn",
         "edge_voice": "bn-IN-TanishaaNeural",
         "gtts_lang": "bn",
-        "whisper_lang": "bn",
         "portals_heading": "সংযুক্ত পোর্টালসমূহ",
         "language_label": "ভাষা নির্বাচন করুন",
         "yellow_box_title": "লাইভ এজেন্টিক ব্রাউজার ভিউ (ইয়েলো বক্স)",
-        "yellow_box_empty": "নিচে বলুন বা টাইপ করুন। VoxSeva পোর্টাল খুলে ফর্ম পূরণ করবে এবং এখানে স্ক্রিনশট দেখাবে।",
-        "mic_label": "আপনার অনুরোধ বলুন (বাংলা / हिन्दी / English)",
-        "demo_mode_label": "ডেমো মোড (মাইক/Whisper না থাকলে এখানে টাইপ করুন)",
-        "demo_placeholder": "যেমন: আমার বার্ধক্য ভাতা দরকার, নাম সুমন ঘোষ, মোবাইল 9830012345",
-        "send_btn": "অনুরোধ পাঠান",
-        "reset_btn": "ব্রাউজার রিসেট করুন",
-        "transcript_heading": "লাইভ ট্রান্সক্রিপ্ট ও এজেন্টের উত্তর",
-        "heard_label": "যা শোনা গেছে",
-        "reply_label": "এজেন্টের উত্তর",
-        "confirm_question": "এই তথ্যগুলো কি সঠিক? ফর্ম পূরণ করার আগে নিশ্চিত করুন:",
-        "yes_btn": "হ্যাঁ, ফর্ম পূরণ করুন",
-        "no_btn": "না, বাতিল করুন",
-        "hints_heading": "ডেমো উদাহরণ",
-        "clarify": "আপনি কোন সরকারি পরিষেবা চাইছেন তা বুঝতে পারিনি। অনুগ্রহ করে 'পেনশন / বার্ধক্য ভাতা' বা 'অভিযোগ / স্ট্রিটলাইট' উল্লেখ করুন।",
-        "cancelled": "ঠিক আছে, আমি এটি বাতিল করেছি। অনুগ্রহ করে আবার বলুন বা টাইপ করুন।",
-        "filled_ok": "আমি {site_name} ফর্মটি আপনার তথ্য দিয়ে পূরণ করেছি। জমা দেওয়ার আগে স্ক্রিনশটটি যাচাই করুন।",
-        "filled_err": "{site_name} খুলতে সমস্যা হয়েছে: {err}",
-        "key_notice": "GEMINI_API_KEY সেট করা নেই — বিল্ট-ইন বহুভাষিক কীওয়ার্ড/রেজেক্স এক্সট্র্যাক্টর চলছে।",
-        "whisper_unavailable": "Whisper STT পাওয়া যায়নি — ডেমো মোড টেক্সট ইনপুট সক্রিয় আছে।",
+        "yellow_box_empty": "আপনার কোন পরিষেবা প্রয়োজন তা বলুন বা লিখুন। VoxSeva পোর্টালের ফর্মটি স্বয়ংক্রিয়ভাবে পরীক্ষা করে ধাপে ধাপে সাহায্য করবে।",
+        "mic_label": "পুশ-টু-টক (বাংলা / हिन्दी / English-এ বলুন)",
+        "chat_label": "আপনার বার্তা লিখুন",
+        "chat_placeholder": "যেমন: আমি বার্ধক্য ভাতার জন্য আবেদন করতে চাই",
+        "send_btn": "পাঠান",
+        "reset_btn": "নতুন আবেদন",
+        "transcript_heading": "লাইভ ক্যাপশন ও সহকারী",
+        "heard_label": "লাইভ ক্যাপশন (আপনি)",
+        "reply_label": "VoxSeva সহকারী",
+        "hints_heading": "উদাহরণ",
+        "key_notice": "GEMINI_API_KEY সেট করা নেই — লোকাল নলেজ বেস এবং ওয়েবসাইট তথ্য সক্রিয় আছে।",
+        "stt_unavailable": "ভয়েস STT উপলব্ধ নয় — টেক্সট ইনপুট সক্রিয় আছে।",
     },
 }
 
 
 def load_sites_local() -> dict[str, Any]:
-    """Load sites.json directly so the UI works even before backend is ready."""
     if not SITES_PATH.exists():
         return {}
     try:
@@ -126,33 +122,27 @@ def load_sites_local() -> dict[str, Any]:
         return {}
 
 
-def check_backend_health() -> tuple[bool, dict[str, Any]]:
-    """Check FastAPI backend health without raising."""
+def check_backend_health() -> bool:
     try:
         resp = requests.get(f"{BACKEND_URL}/health", timeout=1.5)
-        if resp.status_code == 200:
-            return True, resp.json()
+        return resp.status_code == 200
     except Exception:
-        pass
-    return False, {}
+        return False
 
 
 def get_portals(backend_ready: bool) -> dict[str, Any]:
-    """Prefer live /sites from backend, falling back to local sites.json."""
     if backend_ready:
         try:
             resp = requests.get(f"{BACKEND_URL}/sites", timeout=1.5)
-            if resp.status_code == 200:
-                data = resp.json()
-                if isinstance(data, dict):
-                    return data
+            if resp.status_code == 200 and isinstance(resp.json(), dict):
+                return resp.json()
         except Exception:
             pass
     return load_sites_local()
 
 
 def transcribe_audio_bytes(audio_bytes: bytes, lang_cfg: dict[str, Any]) -> tuple[str | None, str | None]:
-    """Transcribe WAV bytes in-memory using lightweight SpeechRecognition (no local ML models)."""
+    """In-memory speech-to-text without saving audio files to disk."""
     if len(audio_bytes) > MAX_AUDIO_BYTES:
         return None, "Audio clip exceeds 10 MB limit"
     try:
@@ -162,22 +152,23 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang_cfg: dict[str, Any]) -> tupl
         with sr.AudioFile(io.BytesIO(audio_bytes)) as source:
             audio_data = recognizer.record(source)
         locale_map = {"en": "en-IN", "hi": "hi-IN", "bn": "bn-IN"}
-        locale = locale_map.get(lang_cfg.get("code", "en"), "en-IN")
-        text = str(recognizer.recognize_google(audio_data, language=locale)).strip()
+        text = str(recognizer.recognize_google(audio_data, language=locale_map.get(lang_cfg["code"], "en-IN"))).strip()
         return (text if text else None), None
     except Exception as exc:
         return None, str(exc)
 
 
-def synthesize_tts(text: str, lang_cfg: dict[str, Any]) -> bytes | None:
-    """Generate MP3 bytes via edge-tts, falling back to gTTS, or None silently."""
-    if not text.strip():
+def synthesize_tts(text: str, lang_cfg: dict[str, Any], slow: bool = False) -> bytes | None:
+    """Synthesize spoken response; supports slow mode and silent offline fallback."""
+    clean = redact_sensitive_from_text(text).strip()
+    if not clean:
         return None
 
-    async def _edge_tts_bytes() -> bytes:
+    async def _edge_tts() -> bytes:
         import edge_tts
 
-        communicate = edge_tts.Communicate(text, lang_cfg["edge_voice"])
+        rate = "-22%" if slow else "+0%"
+        communicate = edge_tts.Communicate(clean, lang_cfg["edge_voice"], rate=rate)
         buf = io.BytesIO()
         async for chunk in communicate.stream():
             if chunk.get("type") == "audio":
@@ -185,7 +176,7 @@ def synthesize_tts(text: str, lang_cfg: dict[str, Any]) -> bytes | None:
         return buf.getvalue()
 
     try:
-        audio = asyncio.run(_edge_tts_bytes())
+        audio = asyncio.run(_edge_tts())
         if audio:
             return audio
     except Exception:
@@ -195,383 +186,380 @@ def synthesize_tts(text: str, lang_cfg: dict[str, Any]) -> bytes | None:
         from gtts import gTTS
 
         buf = io.BytesIO()
-        gTTS(text=text, lang=lang_cfg["gtts_lang"]).write_to_fp(buf)
+        gTTS(text=clean, lang=lang_cfg["gtts_lang"], slow=slow).write_to_fp(buf)
         data = buf.getvalue()
         return data if data else None
     except Exception:
         return None
 
 
-def _extract_with_gemini(user_text: str, sites: dict[str, Any]) -> dict[str, Any] | None:
-    """Use Gemini REST API (via requests, no heavy SDK) to classify target_site and extract fields."""
-    if not GEMINI_API_KEY:
-        return None
-    try:
-        schema_summary = {
-            k: {
-                "name": v.get("name"),
-                "keywords": v.get("keywords", []),
-                "fields": list(v.get("field_map", {}).keys()),
-            }
-            for k, v in sites.items()
-        }
-        prompt = (
-            "You are VoxSeva's intent & entity extractor for English, Hindi (Devanagari/Hinglish), and Bengali.\n"
-            f"Available portals (JSON): {json.dumps(schema_summary, ensure_ascii=False)}\n"
-            f"User request: {json.dumps(user_text, ensure_ascii=False)}\n\n"
-            "Return ONLY valid JSON with keys:\n"
-            '  "target_site": string key from available portals or null if unclear,\n'
-            '  "actions": list of {"field": string_from_portal_fields, "value": string}\n'
-            "Rules:\n"
-            "- Only use field names listed in the chosen portal's fields.\n"
-            "- If the portal expects first_name and last_name and the user gives a full name, split it.\n"
-            "- If the portal expects full_name, keep the full name together.\n"
-            "- Do not invent values not present in the user request.\n"
-        )
-        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
-        resp = requests.post(
-            endpoint,
-            params={"key": GEMINI_API_KEY},
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=12,
-        )
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        raw = (
-            data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text", "")
-            .strip()
-        )
-        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict) and "target_site" in parsed and isinstance(parsed.get("actions"), list):
-            return parsed
-    except Exception:
-        return None
-    return None
-
-
-def _normalize_digits(text: str) -> str:
-    """Convert Devanagari and Bengali numerals to ASCII digits for mobile/address parsing."""
-    trans_table = str.maketrans("०१२३४५६७८९০১২৩৪৫৬৭৮৯", "01234567890123456789")
-    return text.translate(trans_table)
-
-
-def _extract_with_regex(user_text: str, sites: dict[str, Any]) -> dict[str, Any]:
-    """Multilingual regex/keyword fallback for English, Hindi/Hinglish, and Bengali."""
-    normalized = _normalize_digits(user_text)
-    lower_text = normalized.lower()
-
-    extra_keywords: dict[str, list[str]] = {
-        "pension_portal": [
-            "pension",
-            "old age",
-            "वृद्धावस्था",
-            "पेंशन",
-            "বার্ধক্য",
-            "ভাতা",
-            "পেনশন",
-            "bhata",
-        ],
-        "grievance_portal": [
-            "complaint",
-            "grievance",
-            "streetlight",
-            "street light",
-            "garbage",
-            "water",
-            "road",
-            "शिकायत",
-            "स्ट्रीटलाइट",
-            "कचरा",
-            "অভিযোগ",
-            "রাস্তার আলো",
-            "আবর্জনা",
-            "obhijog",
-            "shikayat",
-        ],
+def _new_app_session() -> dict[str, Any]:
+    return {
+        "application_id": f"APP-{uuid.uuid4().hex[:6].upper()}",
+        "selected_service": None,
+        "state": "Started",
+        "collected_data": {},
+        "sensitive_data": {},
+        "detected_schema": [],
+        "field_mapping": {},
+        "current_question_field": None,
+        "question_history": [],
+        "user_verbal_confirmed": False,
+        "submission_status": "Not Started",
+        "reference_number": None,
+        "submission_error": None,
+        "is_submitting": False,
+        "document_consent": False,
+        "security_blocked": False,
+        "security_reason": None,
     }
 
-    target_site: str | None = None
-    best_score = 0
-    for site_key, site_cfg in sites.items():
-        kws = list(site_cfg.get("keywords", [])) + extra_keywords.get(site_key, [])
-        score = sum(1 for kw in kws if kw.lower() in lower_text)
-        if score > best_score:
-            best_score = score
-            target_site = site_key
 
-    if not target_site or target_site not in sites:
-        return {"target_site": None, "actions": []}
+def init_session_state() -> None:
+    defaults: dict[str, Any] = {
+        "language": "English",
+        "app_session": _new_app_session(),
+        "applications_history": [],
+        "chat_history": [],
+        "transcript": "",
+        "reply_text": "",
+        "reply_source": "",
+        "audio_bytes": None,
+        "last_screenshot": None,
+        "used_fallback": False,
+        "last_audio_hash": None,
+        "stt_error": None,
+        "speak_slowly": False,
+        "live_captions": True,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
 
-    allowed_fields = set(sites[target_site].get("field_map", {}).keys())
 
-    # Extract email
-    email_match = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", normalized)
-    email_val = email_match.group(0) if email_match else None
+def _save_to_history(app_sess: dict[str, Any], sites: dict[str, Any]) -> None:
+    if not app_sess.get("selected_service"):
+        return
+    service_name = sites.get(app_sess["selected_service"], {}).get("name", app_sess["selected_service"])
+    record = {
+        "application_id": app_sess["application_id"],
+        "service": service_name,
+        "state": app_sess["state"],
+        "reference_number": app_sess.get("reference_number") or "—",
+    }
+    history: list[dict[str, Any]] = st.session_state.applications_history
+    for idx, item in enumerate(history):
+        if item["application_id"] == record["application_id"]:
+            history[idx] = record
+            return
+    history.insert(0, record)
 
-    # Extract 10-digit mobile number
-    mobile_match = re.search(r"(?:\+91[\s-]?)?([6-9]\d{9}|\d{10})\b", normalized)
-    mobile_val = mobile_match.group(1) if mobile_match else None
 
-    # Extract name across English, Hindi/Hinglish, and Bengali
-    name_patterns = [
-        r"(?:my name is|name is|i am|name\s*:)\s*([^\n,.;।]+?)(?=\s+(?:hai|and|aur|mobile|phone|email|address|at|pata|पता|ঠিকানা)\b|[,.;।]|$)",
-        r"(?:mera naam|मेरा नाम|naam|नाम)\s*[:\-]?\s*([^\n,.;।]+?)(?=\s+(?:hai|हूँ|है|mobile|मोबाइल|phone|email|address|पता)\b|[,.;।]|$)",
-        r"(?:আমার নাম|নাম)\s*[:\-]?\s*([^\n,.;।]+?)(?=\s+(?:মোবাইল|ফোন|ইমেইল|ঠিকানা|mobile|address|email)\b|[,.;।]|$)",
-    ]
-    full_name: str | None = None
-    for pat in name_patterns:
-        m = re.search(pat, normalized, flags=re.IGNORECASE | re.UNICODE)
-        if m:
-            candidate = m.group(1).strip(" :-,.")
-            if candidate:
-                full_name = candidate
+def _get_missing_fields(app_sess: dict[str, Any]) -> list[dict[str, Any]]:
+    schema = app_sess.get("detected_schema", [])
+    collected = app_sess.get("collected_data", {})
+    sensitive = app_sess.get("sensitive_data", {})
+    missing: list[dict[str, Any]] = []
+    for f in schema:
+        fk = f["field_key"]
+        if f.get("input_type") == "file":
+            continue
+        has_val = bool(sensitive.get(fk)) if f.get("sensitive") else bool(collected.get(fk))
+        if f.get("required") and not has_val:
+            missing.append(f)
+    # If portal had no HTML `required` attributes, still collect core non-file fields
+    if not missing and schema:
+        for f in schema:
+            fk = f["field_key"]
+            if f.get("input_type") == "file":
+                continue
+            has_val = bool(sensitive.get(fk)) if f.get("sensitive") else bool(collected.get(fk))
+            if not has_val:
+                missing.append(f)
                 break
-
-    # Extract address across English, Hindi, and Bengali
-    addr_patterns = [
-        r"(?:current address|address|pata|पता|ঠিকানা)\s*(?:is|hai|হল|:)?\s*([^\n.;।]+)",
-    ]
-    address_val: str | None = None
-    for pat in addr_patterns:
-        m = re.search(pat, normalized, flags=re.IGNORECASE | re.UNICODE)
-        if m:
-            candidate = m.group(1).strip(" :-,.")
-            # Trim trailing mobile/email if captured
-            candidate = re.split(r"\b(?:mobile|phone|email|মোবাইল|ईमेल)\b", candidate, maxsplit=1, flags=re.IGNORECASE)[0].strip(" ,.")
-            if candidate:
-                address_val = candidate
-                break
-
-    actions: list[dict[str, str]] = []
-    if full_name:
-        if "full_name" in allowed_fields:
-            actions.append({"field": "full_name", "value": full_name})
-        else:
-            parts = full_name.split()
-            if "first_name" in allowed_fields and parts:
-                actions.append({"field": "first_name", "value": parts[0]})
-            if "last_name" in allowed_fields and len(parts) > 1:
-                actions.append({"field": "last_name", "value": " ".join(parts[1:])})
-
-    if email_val and "email" in allowed_fields:
-        actions.append({"field": "email", "value": email_val})
-
-    if mobile_val and "mobile" in allowed_fields:
-        actions.append({"field": "mobile", "value": mobile_val})
-
-    if address_val and "current_address" in allowed_fields:
-        actions.append({"field": "current_address", "value": address_val})
-
-    return {"target_site": target_site, "actions": actions}
+    return missing
 
 
-def extract_intent_and_entities(user_text: str, sites: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """Run Gemini first when configured, otherwise fall back to regex/keyword extractor."""
-    gemini_res = _extract_with_gemini(user_text, sites)
-    if gemini_res is not None:
-        return gemini_res, "gemini"
-    return _extract_with_regex(user_text, sites), "regex"
-
-
-def format_readback(site_name: str, actions: list[dict[str, str]], lang_cfg: dict[str, Any]) -> str:
-    """Format a human-friendly read-back summary for critical field confirmation."""
-    details = ", ".join(f"{a['field'].replace('_', ' ')}: {a['value']}" for a in actions) if actions else "no fields"
-    return f"{lang_cfg['confirm_question']} {site_name} -> {details}"
-
-
-def execute_fill_request(payload: dict[str, Any]) -> dict[str, Any]:
-    """Send POST /fill to the FastAPI Playwright backend."""
+def _inspect_selected_portal(target_site: str) -> dict[str, Any]:
     try:
-        resp = requests.post(f"{BACKEND_URL}/fill", json=payload, timeout=30)
+        resp = requests.post(f"{BACKEND_URL}/inspect", json={"target_site": target_site}, timeout=20)
         return resp.json()
     except Exception as exc:
-        return {"status": "error", "error": str(exc), "results": [], "latest_screenshot": None}
+        return {"status": "error", "error": str(exc), "fields": []}
+
+
+def _fill_portal_fields(app_sess: dict[str, Any]) -> dict[str, Any]:
+    target_site = app_sess["selected_service"]
+    actions: list[dict[str, Any]] = []
+    for f in app_sess.get("detected_schema", []):
+        fk = f["field_key"]
+        val = app_sess["sensitive_data"].get(fk) if f.get("sensitive") else app_sess["collected_data"].get(fk)
+        if val:
+            actions.append(
+                {
+                    "field_key": fk,
+                    "selector": f.get("selector", ""),
+                    "input_type": f.get("input_type", "text"),
+                    "value": str(val),
+                    "frame_index": int(f.get("frame_index", 0)),
+                }
+            )
+    try:
+        resp = requests.post(f"{BACKEND_URL}/fill", json={"target_site": target_site, "actions": actions}, timeout=25)
+        return resp.json()
+    except Exception as exc:
+        return {"status": "error", "error": str(exc)}
+
+
+def _ask_next_question(app_sess: dict[str, Any], ack_prefix: str = "") -> str:
+    missing = _get_missing_fields(app_sess)
+    if not missing:
+        app_sess["current_question_field"] = None
+        app_sess["state"] = "Ready for Review"
+        fill_res = _fill_portal_fields(app_sess)
+        if fill_res.get("latest_screenshot"):
+            st.session_state.last_screenshot = fill_res["latest_screenshot"]
+            st.session_state.used_fallback = bool(fill_res.get("used_fallback", False))
+        msg = (
+            f"{ack_prefix}All required information has been collected and filled into the form. "
+            "Please review your details below. Say or type 'Yes, submit' and then click 'Confirm and Submit'."
+        ).strip()
+        return msg
+
+    next_field = missing[0]
+    fk = next_field["field_key"]
+    if app_sess["current_question_field"] and app_sess["current_question_field"] != fk:
+        app_sess["question_history"].append(app_sess["current_question_field"])
+    app_sess["current_question_field"] = fk
+
+    if next_field.get("sensitive"):
+        app_sess["state"] = "Awaiting User Input"
+        why = SENSITIVE_WHY_EXPLANATIONS.get(fk, f"Your {next_field['label']} is required by the portal.")
+        return (
+            f"{ack_prefix}{why} For your privacy, please enter your {next_field['label']} manually in the secure field below instead of speaking it."
+        ).strip()
+
+    app_sess["state"] = "Collecting Information"
+    opts = next_field.get("options", [])
+    opts_hint = f" (Options: {', '.join(opts[:5])})" if opts else ""
+    return f"{ack_prefix}What is your {next_field['label']}{opts_hint}?".strip()
+
+
+def _respond(text: str, lang_cfg: dict[str, Any], source: str = "") -> None:
+    safe_reply = redact_sensitive_from_text(text)
+    st.session_state.reply_text = safe_reply
+    st.session_state.reply_source = source
+    st.session_state.chat_history.append({"role": "assistant", "text": safe_reply})
+    st.session_state.audio_bytes = synthesize_tts(safe_reply, lang_cfg, slow=st.session_state.speak_slowly)
+
+
+def process_user_message(raw_text: str, sites: dict[str, Any], lang_cfg: dict[str, Any]) -> None:
+    # Stop any ongoing speech output immediately when user speaks/types
+    st.session_state.audio_bytes = None
+    safe_user_text = redact_sensitive_from_text(raw_text.strip())
+    st.session_state.transcript = safe_user_text
+    st.session_state.chat_history.append({"role": "user", "text": safe_user_text})
+
+    app_sess = st.session_state.app_session
+    cmd = detect_control_command(raw_text)
+
+    if cmd == "stop_speaking":
+        st.session_state.reply_text = "Speech stopped. I am listening whenever you are ready."
+        st.session_state.audio_bytes = None
+        return
+
+    if cmd == "repeat":
+        last = st.session_state.reply_text or "There is nothing to repeat yet."
+        _respond(last, lang_cfg)
+        return
+
+    if cmd == "speak_slowly":
+        st.session_state.speak_slowly = True
+        _respond("Okay, I will speak more slowly. " + (st.session_state.reply_text or ""), lang_cfg)
+        return
+
+    if cmd == "help":
+        _respond(
+            "You can name a service like Old Age Pension or Civic Grievance, answer one question at a time, "
+            "ask questions about eligibility or documents, or say 'change my age' or 'go back' anytime.",
+            lang_cfg,
+        )
+        return
+
+    if cmd == "go_back":
+        if app_sess["question_history"]:
+            prev_field = app_sess["question_history"].pop()
+            app_sess["current_question_field"] = prev_field
+            app_sess["collected_data"].pop(prev_field, None)
+            label = next(
+                (f["label"] for f in app_sess["detected_schema"] if f["field_key"] == prev_field),
+                prev_field.replace("_", " ").title(),
+            )
+            _respond(f"Going back. Please provide your {label}.", lang_cfg)
+        else:
+            _respond("We are at the beginning of the application. Which service would you like to apply for?", lang_cfg)
+        _save_to_history(app_sess, sites)
+        return
+
+    if cmd == "confirm_submit":
+        if app_sess["state"] in ("Ready for Review", "Awaiting Confirmation"):
+            app_sess["user_verbal_confirmed"] = True
+            app_sess["state"] = "Awaiting Confirmation"
+            _respond(
+                "Verbal confirmation received. Please click the 'Confirm and Submit' button below to complete your submission.",
+                lang_cfg,
+            )
+        else:
+            _respond("Please finish providing the required details before confirming submission.", lang_cfg)
+        _save_to_history(app_sess, sites)
+        return
+
+    # Three-level informational Q&A fallback if user asks a question
+    if is_question_or_info_request(raw_text):
+        ans, src = answer_user_question(raw_text, app_sess.get("selected_service"), sites, st.session_state.chat_history)
+        _respond(ans, lang_cfg, source=src)
+        return
+
+    # Select and dynamically inspect portal if not selected yet
+    if not app_sess["selected_service"]:
+        detected_site = detect_service_from_text(raw_text, sites)
+        if not detected_site:
+            _respond(
+                "Sure, I can help you. Please tell me which government service you need, such as Old Age Pension or Civic Grievance.",
+                lang_cfg,
+            )
+            return
+
+        app_sess["selected_service"] = detected_site
+        app_sess["state"] = "Collecting Information"
+        inspect_res = _inspect_selected_portal(detected_site)
+        if inspect_res.get("latest_screenshot"):
+            st.session_state.last_screenshot = inspect_res["latest_screenshot"]
+            st.session_state.used_fallback = bool(inspect_res.get("used_fallback", False))
+
+        if inspect_res.get("security_blocked"):
+            app_sess["security_blocked"] = True
+            app_sess["security_reason"] = inspect_res.get("security_reason")
+            _respond(inspect_res.get("security_reason", "Portal requires manual completion."), lang_cfg)
+            _save_to_history(app_sess, sites)
+            return
+
+        fields = inspect_res.get("fields", [])
+        app_sess["detected_schema"] = fields
+        app_sess["field_mapping"] = {f["field_key"]: f["selector"] for f in fields}
+
+        extracted = extract_non_sensitive_entities(raw_text, fields, None)
+        app_sess["collected_data"].update(extracted)
+        site_name = sites[detected_site].get("name", detected_site)
+        next_q = _ask_next_question(app_sess, ack_prefix=f"I have opened {site_name} and inspected {len(fields)} fields. ")
+        _respond(next_q, lang_cfg)
+        _save_to_history(app_sess, sites)
+        return
+
+    # Handle natural corrections at any point
+    is_corr, corr_field = detect_correction_intent(raw_text, app_sess["detected_schema"])
+    if is_corr:
+        if corr_field:
+            field_meta = next((f for f in app_sess["detected_schema"] if f["field_key"] == corr_field), None)
+            if field_meta and field_meta.get("sensitive"):
+                app_sess["sensitive_data"].pop(corr_field, None)
+                app_sess["current_question_field"] = corr_field
+                app_sess["state"] = "Awaiting User Input"
+                _respond(
+                    f"No problem. Please enter your updated {field_meta['label']} manually in the secure field below.",
+                    lang_cfg,
+                )
+                _save_to_history(app_sess, sites)
+                return
+
+            updated = extract_non_sensitive_entities(raw_text, app_sess["detected_schema"], corr_field)
+            if corr_field in updated:
+                app_sess["collected_data"][corr_field] = updated[corr_field]
+                if app_sess["state"] in ("Ready for Review", "Awaiting Confirmation"):
+                    _fill_portal_fields(app_sess)
+                next_q = _ask_next_question(
+                    app_sess,
+                    ack_prefix=f"No problem. I have updated your {corr_field.replace('_', ' ')} to {updated[corr_field]}. ",
+                )
+                _respond(next_q, lang_cfg)
+                _save_to_history(app_sess, sites)
+                return
+
+            app_sess["current_question_field"] = corr_field
+            _respond(f"Sure, what should I update your {corr_field.replace('_', ' ')} to?", lang_cfg)
+            return
+
+        _respond("Sure, which detail would you like to change (for example, age, address, or phone number)?", lang_cfg)
+        return
+
+    # Normal conversational continuation: extract non-sensitive entities & ask next missing field
+    extracted = extract_non_sensitive_entities(
+        raw_text,
+        app_sess["detected_schema"],
+        app_sess.get("current_question_field"),
+    )
+    ack = ""
+    if extracted:
+        app_sess["collected_data"].update(extracted)
+        ack = "Thank you. "
+        # Live-fill newly collected fields into Playwright
+        fill_res = _fill_portal_fields(app_sess)
+        if fill_res.get("latest_screenshot"):
+            st.session_state.last_screenshot = fill_res["latest_screenshot"]
+            st.session_state.used_fallback = bool(fill_res.get("used_fallback", False))
+
+    next_q = _ask_next_question(app_sess, ack_prefix=ack)
+    _respond(next_q, lang_cfg)
+    _save_to_history(app_sess, sites)
 
 
 def inject_custom_css() -> None:
     st.markdown(
         """
         <style>
-        .stApp {
-            background-color: #f8fafc;
-            color: #0f172a;
-        }
+        .stApp { background-color: #f8fafc; color: #0f172a; }
         .vox-topnav {
             background: linear-gradient(90deg, #0b5ed7 0%, #1d4ed8 100%);
-            color: #ffffff;
-            padding: 16px 24px;
-            border-radius: 12px;
-            margin-bottom: 18px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            box-shadow: 0 4px 12px rgba(29, 78, 216, 0.2);
+            color: #ffffff; padding: 14px 22px; border-radius: 12px; margin-bottom: 16px;
+            display: flex; justify-content: space-between; align-items: center;
         }
-        .vox-topnav h1 {
-            margin: 0;
-            font-size: 30px;
-            font-weight: 800;
-            letter-spacing: 0.4px;
-            color: #ffffff;
-        }
-        .vox-topnav p {
-            margin: 2px 0 0 0;
-            font-size: 14px;
-            color: #dbeafe;
-        }
-        .vox-badge-ready {
-            background: #16a34a;
-            color: #ffffff;
-            padding: 6px 14px;
-            border-radius: 999px;
-            font-weight: 700;
-            font-size: 14px;
-            border: 2px solid #bbf7d0;
-        }
-        .vox-badge-starting {
-            background: #d97706;
-            color: #ffffff;
-            padding: 6px 14px;
-            border-radius: 999px;
-            font-weight: 700;
-            font-size: 14px;
-            border: 2px solid #fde68a;
-        }
-        .vox-green-panel {
-            background-color: #e8f5e9;
-            border: 2px solid #2e7d32;
-            border-radius: 12px;
-            padding: 16px;
-            color: #1b5e20;
-        }
-        .vox-green-panel h3 {
-            margin-top: 0;
-            color: #1b5e20;
-            font-size: 20px;
-        }
-        .vox-portal-card {
-            background: #ffffff;
-            border-left: 5px solid #2e7d32;
-            border-radius: 8px;
-            padding: 10px 12px;
-            margin-bottom: 10px;
-            font-size: 15px;
-            color: #111827;
-        }
-        .vox-yellow-box {
-            background-color: #fffde7;
-            border: 3px solid #fbc02d;
-            border-radius: 12px;
-            padding: 16px;
-            margin-bottom: 14px;
-        }
-        .vox-yellow-box h3 {
-            margin-top: 0;
-            color: #7c2d12;
-            font-size: 20px;
-        }
-        [data-testid="stAudioInput"] {
-            border: 3px solid #7e22ce !important;
-            border-radius: 12px !important;
-            background-color: #f3e8ff !important;
-            padding: 8px !important;
-        }
-        [data-testid="stAudioInput"] button {
-            background-color: #7e22ce !important;
-            color: #ffffff !important;
-        }
-        .vox-transcript-box {
-            background: #ffffff;
-            border: 2px solid #2e7d32;
-            border-radius: 8px;
-            padding: 12px;
-            font-size: 16px;
-            color: #0f172a;
-            margin-bottom: 12px;
-        }
+        .vox-topnav h1 { margin: 0; font-size: 28px; font-weight: 800; color: #ffffff; }
+        .vox-topnav p { margin: 2px 0 0 0; font-size: 14px; color: #dbeafe; }
+        .vox-badge-ready { background: #16a34a; color: #fff; padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 13px; }
+        .vox-badge-starting { background: #d97706; color: #fff; padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 13px; }
+        .vox-green-panel { background-color: #e8f5e9; border: 2px solid #2e7d32; border-radius: 12px; padding: 14px; color: #1b5e20; }
+        .vox-portal-card { background: #ffffff; border-left: 5px solid #2e7d32; border-radius: 8px; padding: 9px 11px; margin-bottom: 8px; font-size: 14px; color: #111827; }
+        .vox-yellow-box { background-color: #fffde7; border: 3px solid #fbc02d; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+        .vox-transcript-box { background: #ffffff; border: 2px solid #2e7d32; border-radius: 8px; padding: 10px 12px; font-size: 15px; color: #0f172a; margin-bottom: 10px; }
+        [data-testid="stAudioInput"] { border: 3px solid #7e22ce !important; border-radius: 12px !important; background-color: #f3e8ff !important; padding: 6px !important; }
+        [data-testid="stAudioInput"] button { background-color: #7e22ce !important; color: #ffffff !important; }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
 
-def init_session_state() -> None:
-    defaults: dict[str, Any] = {
-        "language": "English",
-        "transcript": "",
-        "reply_text": "",
-        "audio_bytes": None,
-        "last_screenshot": None,
-        "pending_action": None,
-        "fill_results": [],
-        "used_fallback": False,
-        "last_audio_hash": None,
-        "whisper_error": None,
-        "extractor_used": None,
-    }
-    for key, val in defaults.items():
-        if key not in st.session_state:
-            st.session_state[key] = val
-
-
-def handle_user_utterance(text: str, sites: dict[str, Any], lang_cfg: dict[str, Any]) -> None:
-    """Process transcript -> intent/entities -> confirmation or clarifying question."""
-    st.session_state.transcript = text
-    st.session_state.fill_results = []
-
-    parsed, extractor_used = extract_intent_and_entities(text, sites)
-    st.session_state.extractor_used = extractor_used
-
-    target_site = parsed.get("target_site")
-    actions = parsed.get("actions", [])
-
-    if not target_site or target_site not in sites:
-        st.session_state.pending_action = None
-        st.session_state.reply_text = lang_cfg["clarify"]
-        st.session_state.audio_bytes = synthesize_tts(lang_cfg["clarify"], lang_cfg)
-        return
-
-    site_name = sites[target_site].get("name", target_site)
-    has_critical = any(a.get("field") in CRITICAL_FIELDS for a in actions)
-
-    if has_critical or actions:
-        st.session_state.pending_action = {"target_site": target_site, "actions": actions}
-        readback = format_readback(site_name, actions, lang_cfg)
-        st.session_state.reply_text = readback
-        st.session_state.audio_bytes = synthesize_tts(readback, lang_cfg)
-    else:
-        # No entities extracted yet; fill/open portal directly or ask for details
-        st.session_state.pending_action = {"target_site": target_site, "actions": []}
-        readback = format_readback(site_name, [], lang_cfg)
-        st.session_state.reply_text = readback
-        st.session_state.audio_bytes = synthesize_tts(readback, lang_cfg)
-
-
 def main() -> None:
-    st.set_page_config(page_title="VoxSeva - Agentic Voice Browser", layout="wide")
+    st.set_page_config(page_title="VoxSeva - Agentic Voice Assistant", layout="wide")
     init_session_state()
     inject_custom_css()
 
-    backend_ready, _health = check_backend_health()
+    backend_ready = check_backend_health()
     sites = get_portals(backend_ready)
+    app_sess = st.session_state.app_session
+    lang_cfg = LANGUAGES[st.session_state.language]
 
     badge_html = (
         '<span class="vox-badge-ready">● Ready</span>'
         if backend_ready
         else '<span class="vox-badge-starting">● Backend starting...</span>'
     )
-
     st.markdown(
         f"""
         <div class="vox-topnav">
           <div>
             <h1>VoxSeva</h1>
-            <p>Voice-First Multilingual Agentic Browser for Citizen Services</p>
+            <p>Continuous Multilingual Voice-First Agentic Assistant | Session: {app_sess['application_id']} | State: <strong>{app_sess['state']}</strong></p>
           </div>
           <div>{badge_html}</div>
         </div>
@@ -580,16 +568,15 @@ def main() -> None:
     )
 
     if not GEMINI_API_KEY:
-        lang_tmp = LANGUAGES[st.session_state.language]
-        st.info(f"ℹ️ {lang_tmp['key_notice']}")
+        st.info(f"ℹ️ {lang_cfg['key_notice']}")
 
     left_col, center_col, right_col = st.columns([1.0, 1.8, 1.2], gap="medium")
 
-    # LEFT PANEL (GREEN)
+    # LEFT PANEL: Language, Portals, Progress & Applications Dashboard
     with left_col:
         st.markdown('<div class="vox-green-panel">', unsafe_allow_html=True)
         selected_lang = st.selectbox(
-            LANGUAGES[st.session_state.language]["language_label"],
+            lang_cfg["language_label"],
             options=list(LANGUAGES.keys()),
             index=list(LANGUAGES.keys()).index(st.session_state.language),
         )
@@ -597,144 +584,231 @@ def main() -> None:
             st.session_state.language = selected_lang
             st.rerun()
 
-        lang_cfg = LANGUAGES[st.session_state.language]
-        st.markdown(f"<h3>{lang_cfg['portals_heading']}</h3>", unsafe_allow_html=True)
+        st.markdown(f"### {lang_cfg['portals_heading']}")
+        for key, info in sites.items():
+            st.markdown(
+                f"""<div class="vox-portal-card"><strong>{info.get('name', key)}</strong><br/><small>{info.get('description', '')}</small></div>""",
+                unsafe_allow_html=True,
+            )
 
-        if not sites:
-            st.warning("No portals found in sites.json")
-        else:
-            for key, info in sites.items():
-                kws = ", ".join(info.get("keywords", [])[:4])
-                st.markdown(
-                    f"""
-                    <div class="vox-portal-card">
-                      <strong>{info.get('name', key)}</strong><br/>
-                      <small>ID: <code>{key}</code></small><br/>
-                      <small>Keywords: {kws}</small>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+        if app_sess.get("detected_schema"):
+            total = len([f for f in app_sess["detected_schema"] if f.get("input_type") != "file"])
+            missing = len(_get_missing_fields(app_sess))
+            done = max(0, total - missing)
+            st.markdown("**Application Progress**")
+            st.progress(done / total if total else 0.0, text=f"{done}/{total} fields collected")
+
+        if st.session_state.applications_history:
+            st.markdown("**Applications Dashboard**")
+            for rec in st.session_state.applications_history[:5]:
+                st.caption(f"• `{rec['application_id']}` — {rec['service']} (**{rec['state']}**) | Ref: `{rec['reference_number']}`")
         st.markdown("</div>", unsafe_allow_html=True)
 
-    # CENTER PANEL (WHITE + YELLOW BOX + PURPLE MIC)
+    # CENTER PANEL: Yellow Box, Voice Controls, Secure Sensitive Input, Review & Submit
     with center_col:
-        st.markdown(
-            f'<div class="vox-yellow-box"><h3>{lang_cfg["yellow_box_title"]}</h3>',
-            unsafe_allow_html=True,
-        )
+        st.markdown(f'<div class="vox-yellow-box"><h3>{lang_cfg["yellow_box_title"]}</h3>', unsafe_allow_html=True)
         if st.session_state.last_screenshot:
-            img_bytes = base64.b64decode(st.session_state.last_screenshot)
-            st.image(img_bytes, use_container_width=True)
+            st.image(base64.b64decode(st.session_state.last_screenshot), use_container_width=True)
             if st.session_state.used_fallback:
-                st.caption("⚠️ External portal unreachable — rendered using local offline mock portal.")
+                st.caption("⚠️ External portal unreachable — using local simulated portal.")
         else:
             st.info(lang_cfg["yellow_box_empty"])
         st.markdown("</div>", unsafe_allow_html=True)
 
-        # Purple Mic (st.audio_input)
+        # Voice Controls Bar
+        vc1, vc2, vc3, vc4, vc5 = st.columns(5)
+        if vc1.button("⏹ Stop Speaking", use_container_width=True):
+            st.session_state.audio_bytes = None
+            st.rerun()
+        if vc2.button("🔁 Repeat", use_container_width=True):
+            process_user_message("repeat", sites, lang_cfg)
+            st.rerun()
+        if vc3.button("🐢 Slow", use_container_width=True):
+            st.session_state.speak_slowly = not st.session_state.speak_slowly
+            st.rerun()
+        if vc4.button("⬅ Go Back", use_container_width=True):
+            process_user_message("go back", sites, lang_cfg)
+            st.rerun()
+        if vc5.button("❓ Help", use_container_width=True):
+            process_user_message("help", sites, lang_cfg)
+            st.rerun()
+
+        st.session_state.live_captions = st.toggle("Live Captions", value=st.session_state.live_captions)
+
+        # Purple Mic (Push-to-Talk)
         audio_val = st.audio_input(lang_cfg["mic_label"])
         if audio_val is not None:
             raw_audio = audio_val.getvalue()
             audio_hash = hashlib.sha256(raw_audio).hexdigest()
             if audio_hash != st.session_state.last_audio_hash:
                 st.session_state.last_audio_hash = audio_hash
-                with st.spinner("Transcribing audio..."):
+                st.session_state.audio_bytes = None  # Stop assistant speech on user voice
+                with st.spinner("Transcribing..."):
                     transcript_text, err = transcribe_audio_bytes(raw_audio, lang_cfg)
                 if transcript_text:
-                    st.session_state.whisper_error = None
-                    handle_user_utterance(transcript_text, sites, lang_cfg)
+                    st.session_state.stt_error = None
+                    process_user_message(transcript_text, sites, lang_cfg)
                     st.rerun()
                 else:
-                    st.session_state.whisper_error = err or "Empty transcript"
+                    st.session_state.stt_error = err or "Empty transcript"
 
-        if st.session_state.whisper_error:
-            st.warning(f"{lang_cfg['whisper_unavailable']} ({st.session_state.whisper_error})")
+        if st.session_state.stt_error:
+            st.warning(f"{lang_cfg['stt_unavailable']} ({st.session_state.stt_error})")
 
-        # Demo Mode Text Input Fallback
-        with st.form("demo_text_form", clear_on_submit=False):
-            typed_text = st.text_input(
-                lang_cfg["demo_mode_label"],
-                placeholder=lang_cfg["demo_placeholder"],
-            )
-            c1, c2 = st.columns([1, 1])
-            submitted = c1.form_submit_button(lang_cfg["send_btn"], use_container_width=True)
-            reset_clicked = c2.form_submit_button(lang_cfg["reset_btn"], use_container_width=True)
+        # Text Input Fallback / Seamless Switching
+        with st.form("vox_chat_form", clear_on_submit=True):
+            typed_text = st.text_input(lang_cfg["chat_label"], placeholder=lang_cfg["chat_placeholder"])
+            c1, c2 = st.columns([3, 1])
+            sent = c1.form_submit_button(lang_cfg["send_btn"], use_container_width=True)
+            reset = c2.form_submit_button(lang_cfg["reset_btn"], use_container_width=True)
 
-        if submitted and typed_text.strip():
-            handle_user_utterance(typed_text.strip(), sites, lang_cfg)
+        if sent and typed_text.strip():
+            process_user_message(typed_text.strip(), sites, lang_cfg)
             st.rerun()
 
-        if reset_clicked:
+        if reset:
             try:
                 requests.post(f"{BACKEND_URL}/reset", timeout=3)
             except Exception:
                 pass
+            st.session_state.app_session = _new_app_session()
             st.session_state.last_screenshot = None
-            st.session_state.pending_action = None
-            st.session_state.fill_results = []
+            st.session_state.transcript = ""
             st.session_state.reply_text = ""
             st.session_state.audio_bytes = None
             st.rerun()
 
-    # RIGHT PANEL (GREEN)
+        # Secure Manual Input for Sensitive Fields (NEVER spoken)
+        cur_fk = app_sess.get("current_question_field")
+        cur_meta = next((f for f in app_sess.get("detected_schema", []) if f["field_key"] == cur_fk), None)
+        if cur_meta and cur_meta.get("sensitive"):
+            with st.container(border=True):
+                st.markdown(f"### 🔒 Secure Manual Entry: {cur_meta['label']}")
+                st.caption("For your privacy, sensitive fields are entered manually and masked from logs, transcripts, and AI prompts.")
+                with st.form("secure_sensitive_form"):
+                    sens_val = st.text_input(
+                        f"Enter {cur_meta['label']}",
+                        type="password" if cur_fk in ("aadhaar", "pan", "bank_account", "password", "otp") else "default",
+                        key=f"sens_input_{cur_fk}",
+                    )
+                    save_sens = st.form_submit_button("Save Securely", type="primary")
+                if save_sens:
+                    ok, err_msg = validate_sensitive_value(cur_fk, sens_val)
+                    if not ok:
+                        st.error(err_msg)
+                    else:
+                        app_sess["sensitive_data"][cur_fk] = sens_val.strip()
+                        fill_res = _fill_portal_fields(app_sess)
+                        if fill_res.get("latest_screenshot"):
+                            st.session_state.last_screenshot = fill_res["latest_screenshot"]
+                        next_q = _ask_next_question(app_sess, ack_prefix="Thank you. I have received the information securely. ")
+                        _respond(next_q, lang_cfg)
+                        _save_to_history(app_sess, sites)
+                        st.rerun()
+
+        # Explicit Document Access Consent (if portal has file upload)
+        if any(f.get("input_type") == "file" for f in app_sess.get("detected_schema", [])):
+            app_sess["document_consent"] = st.checkbox(
+                "I explicitly consent to reviewing and attaching supporting documents manually (never sent to external AI).",
+                value=app_sess.get("document_consent", False),
+            )
+
+        # Review & Functional Submission Screen
+        if app_sess["state"] in ("Ready for Review", "Awaiting Confirmation", "Submitting", "Submitted", "Failed"):
+            with st.container(border=True):
+                st.markdown("## 📋 Application Review & Submission")
+                st.write(f"**Status:** `{app_sess['state']}` | **Application ID:** `{app_sess['application_id']}`")
+
+                for f in app_sess.get("detected_schema", []):
+                    fk = f["field_key"]
+                    if f.get("sensitive"):
+                        val = mask_sensitive_value(fk, app_sess["sensitive_data"].get(fk, ""))
+                        st.write(f"- **{f['label']} (Protected):** `{val}`")
+                    elif f.get("input_type") != "file":
+                        val = app_sess["collected_data"].get(fk, "—")
+                        st.write(f"- **{f['label']}:** {val}")
+
+                # Edit Information option
+                editable = [f["field_key"] for f in app_sess.get("detected_schema", []) if f.get("input_type") != "file"]
+                if editable and app_sess["state"] != "Submitted":
+                    ec1, ec2 = st.columns([2, 1])
+                    edit_choice = ec1.selectbox("Edit Information (select a field to correct)", options=editable)
+                    if ec2.button("Edit Selected Field", use_container_width=True):
+                        app_sess["current_question_field"] = edit_choice
+                        app_sess["state"] = "Collecting Information"
+                        app_sess["user_verbal_confirmed"] = False
+                        _respond(f"Sure, let's update {edit_choice.replace('_', ' ')}. Please provide the new value.", lang_cfg)
+                        st.rerun()
+
+                # Dual-Confirmation Gate: Verbal confirmation + Physical Confirm and Submit button
+                verbal_icon = "✅" if app_sess["user_verbal_confirmed"] else "⏳"
+                st.write(f"{verbal_icon} **Verbal Confirmation:** {'Received' if app_sess['user_verbal_confirmed'] else 'Say or type \"Yes, submit\" first'}")
+
+                if app_sess["state"] == "Submitted":
+                    st.success(f"✅ Submitted! Reference Number: `{app_sess['reference_number']}` (Simulated Demo Portal)")
+                else:
+                    if app_sess["state"] == "Failed" and app_sess.get("submission_error"):
+                        st.error(f"Submission failed: {app_sess['submission_error']} — Your entered details are preserved; you can retry.")
+
+                    submit_disabled = bool(app_sess["is_submitting"])
+                    if st.button("Confirm and Submit", type="primary", use_container_width=True, disabled=submit_disabled):
+                        if not app_sess["user_verbal_confirmed"]:
+                            st.warning("Please provide verbal/text confirmation first (say or type 'Yes, submit').")
+                        else:
+                            app_sess["is_submitting"] = True
+                            app_sess["state"] = "Submitting"
+                            with st.spinner("Submitting application..."):
+                                try:
+                                    sub_resp = requests.post(
+                                        f"{BACKEND_URL}/submit",
+                                        json={
+                                            "target_site": app_sess["selected_service"],
+                                            "confirm": True,
+                                            "used_fallback": st.session_state.used_fallback,
+                                        },
+                                        timeout=15,
+                                    ).json()
+                                except Exception as exc:
+                                    sub_resp = {"status": "failed", "error": str(exc)}
+                            app_sess["is_submitting"] = False
+                            if sub_resp.get("status") == "submitted":
+                                app_sess["state"] = "Submitted"
+                                app_sess["reference_number"] = sub_resp.get("reference_number")
+                                app_sess["submission_error"] = None
+                                if sub_resp.get("latest_screenshot"):
+                                    st.session_state.last_screenshot = sub_resp["latest_screenshot"]
+                                _respond(sub_resp.get("message", "Application submitted."), lang_cfg)
+                            else:
+                                app_sess["state"] = "Failed"
+                                app_sess["submission_error"] = sub_resp.get("error", "Unknown error")
+                                _respond(f"Submission failed: {app_sess['submission_error']}. You can retry safely.", lang_cfg)
+                            _save_to_history(app_sess, sites)
+                            st.rerun()
+
+    # RIGHT PANEL: Live Captions, Assistant Reply, TTS Audio, Hints
     with right_col:
         st.markdown('<div class="vox-green-panel">', unsafe_allow_html=True)
         st.markdown(f"<h3>{lang_cfg['transcript_heading']}</h3>", unsafe_allow_html=True)
 
-        st.markdown(f"**{lang_cfg['heard_label']}:**")
-        st.markdown(
-            f'<div class="vox-transcript-box">{st.session_state.transcript or "—"}</div>',
-            unsafe_allow_html=True,
-        )
+        if st.session_state.live_captions:
+            st.markdown(f"**{lang_cfg['heard_label']}:**")
+            st.markdown(f'<div class="vox-transcript-box">{st.session_state.transcript or "—"}</div>', unsafe_allow_html=True)
 
         st.markdown(f"**{lang_cfg['reply_label']}:**")
-        st.markdown(
-            f'<div class="vox-transcript-box">{st.session_state.reply_text or "—"}</div>',
-            unsafe_allow_html=True,
-        )
+        st.markdown(f'<div class="vox-transcript-box">{st.session_state.reply_text or "—"}</div>', unsafe_allow_html=True)
+        if st.session_state.reply_source:
+            st.caption(f"Source: {st.session_state.reply_source}")
 
         if st.session_state.audio_bytes:
             st.audio(st.session_state.audio_bytes, format="audio/mp3", autoplay=True)
 
-        # Confirmation buttons before filling critical values
-        if st.session_state.pending_action:
-            st.json(st.session_state.pending_action)
-            yes_col, no_col = st.columns(2)
-            if yes_col.button(lang_cfg["yes_btn"], type="primary", use_container_width=True):
-                payload = st.session_state.pending_action
-                with st.spinner("Agentic browser filling form..."):
-                    res = execute_fill_request(payload)
-                site_name = sites.get(payload["target_site"], {}).get("name", payload["target_site"])
-                if res.get("status") == "ok":
-                    st.session_state.last_screenshot = res.get("latest_screenshot")
-                    st.session_state.fill_results = res.get("results", [])
-                    st.session_state.used_fallback = bool(res.get("used_fallback", False))
-                    msg = lang_cfg["filled_ok"].format(site_name=site_name)
-                else:
-                    msg = lang_cfg["filled_err"].format(site_name=site_name, err=res.get("error", "Unknown error"))
-                st.session_state.pending_action = None
-                st.session_state.reply_text = msg
-                st.session_state.audio_bytes = synthesize_tts(msg, lang_cfg)
-                st.rerun()
-
-            if no_col.button(lang_cfg["no_btn"], use_container_width=True):
-                st.session_state.pending_action = None
-                st.session_state.reply_text = lang_cfg["cancelled"]
-                st.session_state.audio_bytes = synthesize_tts(lang_cfg["cancelled"], lang_cfg)
-                st.rerun()
-
-        if st.session_state.fill_results:
-            with st.expander("Field Fill Status", expanded=True):
-                for item in st.session_state.fill_results:
-                    st.write(f"- `{item['field']}` ({item.get('selector')}): **{item['status']}**")
-
         st.markdown(f"### {lang_cfg['hints_heading']}")
         st.markdown(
             """
-            - **Hindi / Hinglish:** `Mujhe pension chahiye, mera naam Rahul Sharma hai, mobile 9876543210`
-            - **English:** `I want to complain about a broken streetlight, my name is Anita Das, address 12 Park Street`
-            - **Bengali:** `আমার বার্ধক্য ভাতা দরকার, নাম সুমন ঘোষ, মোবাইল 9830012345`
+            - **Start:** `I want to apply for an old-age pension`
+            - **Question (KB / Web / Gemini):** `Who is eligible for old age pension?`
+            - **Correction:** `Wait, I want to correct my age. It is 65.`
+            - **Confirm:** `Yes, submit`
             """
         )
         st.markdown("</div>", unsafe_allow_html=True)

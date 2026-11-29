@@ -1,0 +1,55 @@
+{
+  "services": {
+    "pension_portal": {
+      "title": "Old Age Pension Scheme (IGNOAPS / State Pension)",
+      "official_source": "https://nsap.nic.in/",
+      "eligibility": [
+        "Applicant must generally be 60 years of age or older (age threshold may vary slightly by state).",
+        "Applicant must belong to a Below Poverty Line (BPL) or economically weaker household as per state norms.",
+        "Applicant must be a resident of the state where the application is submitted."
+      ],
+      "required_documents": [
+        "Aadhaar Card (entered manually for privacy)",
+        "Age proof (Birth certificate, Voter ID, or school/medical record)",
+        "Residence / Domicile proof",
+        "Bank passbook / Account number and IFSC code for Direct Benefit Transfer (DBT)"
+      ],
+      "process": "Fill personal, address, and bank details on the pension portal, review carefully, and submit for verification by the local municipal/block office.",
+      "faqs": [
+        {
+          "q": "Who is eligible for old age pension?",
+          "a": "Senior citizens aged 60 years or above belonging to eligible low-income/BPL households can apply."
+        },
+        {
+          "q": "Is there any application fee for old age pension?",
+          "a": "Government old-age pension applications on official portals are generally free of charge."
+        },
+        {
+          "q": "Why is Aadhaar or bank account needed?",
+          "a": "Aadhaar helps prevent duplicate claims and bank details are required for Direct Benefit Transfer (DBT) of the monthly pension."
+        }
+      ]
+    },
+    "grievance_portal": {
+      "title": "Civic & Public Grievance Redressal",
+      "official_source": "https://pgportal.gov.in/",
+      "eligibility": [
+        "Any citizen can lodge a civic or public service grievance (e.g., broken streetlights, garbage collection, water supply, road repair)."
+      ],
+      "required_documents": [
+        "No mandatory documents for basic civic complaints; optional supporting photo or reference number if available."
+      ],
+      "process": "Provide your name, contact email, and full location/address of the issue, review the details, and submit to receive a tracking reference number.",
+      "faqs": [
+        {
+          "q": "What complaints can I file here?",
+          "a": "You can report municipal issues such as broken streetlights, uncollected garbage, drainage blocks, or damaged roads."
+        },
+        {
+          "q": "How do I track my grievance?",
+          "a": "After submitting, you receive an acknowledgement reference number that can be used to track status on the portal."
+        }
+      ]
+    }
+  }
+}

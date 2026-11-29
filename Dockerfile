@@ -25,7 +25,7 @@ RUN playwright install --with-deps chromium \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /root/.cache /tmp/* /var/tmp/*
 
-COPY sites.json backend.py app.py start.sh ./
+COPY sites.json knowledge_base.json backend.py assistant.py app.py start.sh ./
 RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
 
 EXPOSE 8000 8501
