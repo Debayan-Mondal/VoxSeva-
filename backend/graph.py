@@ -1,0 +1,643 @@
+import uuid
+from typing import Any
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+
+from assistant import (
+    SENSITIVE_WHY_EXPLANATIONS,
+    answer_user_question,
+    detect_control_command,
+    detect_correction_intent,
+    detect_service_from_text,
+    extract_non_sensitive_entities,
+    is_question_or_info_request,
+    redact_sensitive_from_text,
+)
+from backend.browser import load_sites, playwright_manager
+from backend.llm import reason_with_langchain_llm
+from backend.state import VoxSevaAgentState, get_sensitive_keys, get_sensitive_value
+from backend.tools import (
+    analyse_form_requirements,
+    ask_user,
+    check_form_completion,
+    clarify_user_response,
+    handle_user_correction,
+    inspect_checkbox_options,
+    inspect_dropdown_options,
+    prepare_application_review,
+    request_checkbox_confirmation,
+)
+
+MAX_AGENT_ITERATIONS = 8
+_checkpointer = MemorySaver()
+
+
+def _build_state_summary(state: VoxSevaAgentState) -> dict[str, Any]:
+    """Minimal, non-sensitive summary passed to the LangChain LLM reasoning engine."""
+    return {
+        "selected_service": state.get("selected_service"),
+        "application_state": state.get("application_state"),
+        "pending_field_key": state.get("pending_field_key"),
+        "pending_input_type": state.get("pending_input_type"),
+        "pending_options": state.get("pending_options", []),
+        "collected_data": state.get("collected_data", {}),
+        "sensitive_fields_provided": state.get("sensitive_fields_provided", []),
+        "missing_fields": state.get("missing_fields", []),
+        "schema_fields": [
+            {
+                "field_key": f["field_key"],
+                "label": f["label"],
+                "input_type": f["input_type"],
+                "required": f.get("required", False),
+                "sensitive": f.get("sensitive", False),
+                "options": f.get("options", []),
+            }
+            for f in state.get("detected_schema", [])
+        ],
+        "available_services": list(load_sites().keys()),
+    }
+
+
+# ---------------------------------------------------------------------------
+# LangGraph Nodes
+# ---------------------------------------------------------------------------
+
+async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
+    """Central entry node: uses LangChain LLM + deterministic priority rules (Corrections first!)."""
+    raw_msg = state.get("latest_user_message", "").strip()
+    safe_msg = redact_sensitive_from_text(raw_msg)
+    history = list(state.get("conversation_history", []))
+    history.append({"role": "user", "text": safe_msg})
+
+    app_id = state.get("application_id") or f"APP-{uuid.uuid4().hex[:6].upper()}"
+    sites = load_sites()
+    schema = state.get("detected_schema", [])
+    pending_fk = state.get("pending_field_key")
+    pending_type = state.get("pending_input_type", "text")
+
+    # Guard: already submitted
+    if state.get("application_state") == "Submitted":
+        return {
+            "application_id": app_id,
+            "conversation_history": history,
+            "current_intent": "already_submitted",
+            "assistant_message": (
+                f"Application {app_id} is already submitted (Ref: {state.get('reference_number')}). "
+                "Click 'New Application' to start another one."
+            ),
+            "next_node": "update_application_status",
+        }
+
+    # Voice control commands
+    cmd = detect_control_command(raw_msg)
+    if cmd == "stop_speaking":
+        return {
+            "application_id": app_id,
+            "conversation_history": history,
+            "current_intent": "stop_speaking",
+            "assistant_message": "Speech stopped. I am listening whenever you are ready.",
+            "next_node": "update_application_status",
+        }
+    if cmd == "repeat":
+        return {
+            "application_id": app_id,
+            "conversation_history": history,
+            "current_intent": "repeat",
+            "assistant_message": state.get("assistant_message") or "Nothing to repeat yet.",
+            "next_node": "update_application_status",
+        }
+    if cmd == "help":
+        return {
+            "application_id": app_id,
+            "conversation_history": history,
+            "current_intent": "help",
+            "assistant_message": (
+                "Name a service (Old Age Pension or Civic Grievance), answer one question at a time, "
+                "ask about eligibility or documents, or say 'change my age' / 'go back' anytime."
+            ),
+            "next_node": "update_application_status",
+        }
+    if cmd == "go_back":
+        q_hist = list(state.get("question_history", []))
+        if q_hist:
+            prev_fk = q_hist.pop()
+            collected = dict(state.get("collected_data", {}))
+            collected.pop(prev_fk, None)
+            label = next((f["label"] for f in schema if f["field_key"] == prev_fk), prev_fk.replace("_", " ").title())
+            return {
+                "application_id": app_id,
+                "conversation_history": history,
+                "question_history": q_hist,
+                "collected_data": collected,
+                "pending_field_key": prev_fk,
+                "pending_input_type": "text",
+                "current_intent": "go_back",
+                "assistant_message": f"Going back. What is your {label}?",
+                "next_node": "update_application_status",
+            }
+        return {
+            "application_id": app_id,
+            "conversation_history": history,
+            "current_intent": "go_back",
+            "assistant_message": "We are at the start. Which government service do you need?",
+            "next_node": "update_application_status",
+        }
+    if cmd == "confirm_submit":
+        if state.get("application_state") in ("Ready for Review", "Awaiting Confirmation"):
+            return {
+                "application_id": app_id,
+                "conversation_history": history,
+                "user_verbal_confirmed": True,
+                "application_state": "Awaiting Confirmation",
+                "pending_input_type": "review",
+                "current_intent": "confirm_submit",
+                "assistant_message": "Verbal confirmation received. Now click 'Confirm and Submit' to complete submission.",
+                "next_node": "await_user_confirmation",
+            }
+        return {
+            "application_id": app_id,
+            "conversation_history": history,
+            "current_intent": "confirm_submit",
+            "assistant_message": "Please complete all required fields before confirming submission.",
+            "next_node": "update_application_status",
+        }
+
+    # Ask LangChain LLM central brain for structured reasoning (with deterministic fallback)
+    summary = _build_state_summary(state)
+    decision, source_tag = reason_with_langchain_llm(safe_msg, summary)
+
+    # Priority 1: Corrections (LLM or deterministic detector)
+    is_corr, corr_field = detect_correction_intent(raw_msg, schema)
+    if (decision and decision.intent == "correction") or is_corr:
+        target_corr = (decision.correction_field if decision and decision.correction_field else corr_field)
+        new_val = None
+        if decision and target_corr and target_corr in decision.extracted_fields:
+            new_val = decision.extracted_fields[target_corr]
+        else:
+            ext = extract_non_sensitive_entities(raw_msg, schema, target_corr)
+            if target_corr and target_corr in ext:
+                new_val = ext[target_corr]
+        return {
+            "application_id": app_id,
+            "conversation_history": history,
+            "current_intent": "correction",
+            "reply_source": source_tag,
+            "correction_request": {"field_key": target_corr, "new_value": new_val},
+            "next_node": "handle_correction",
+        }
+
+    # Priority 2: Informational Q&A (3-level fallback)
+    if (decision and decision.intent == "question") or is_question_or_info_request(raw_msg):
+        ans, qa_src = answer_user_question(raw_msg, state.get("selected_service"), sites, history)
+        return {
+            "application_id": app_id,
+            "conversation_history": history,
+            "current_intent": "question",
+            "reply_source": qa_src,
+            "assistant_message": ans,
+            "next_node": "update_application_status",
+        }
+
+    # Priority 3: Pending checkbox decision
+    if pending_type == "checkbox" and pending_fk:
+        low = raw_msg.lower()
+        accepted = decision.checkbox_accepted if (decision and decision.checkbox_accepted is not None) else (
+            True if any(w in low for w in ("yes", "yeah", "confirm", "agree", "हाँ", "হ্যাঁ")) else
+            False if any(w in low for w in ("no", "nope", "disagree", "नहीं", "না")) else None
+        )
+        if accepted is not None:
+            decisions = dict(state.get("checkbox_decisions", {}))
+            decisions[pending_fk] = accepted
+            return {
+                "application_id": app_id,
+                "conversation_history": history,
+                "checkbox_decisions": decisions,
+                "current_intent": "checkbox_decision",
+                "reply_source": source_tag,
+                "next_node": "handle_checkbox",
+            }
+
+    # Priority 4: Pending dropdown / radio decision
+    if pending_type in ("dropdown", "radio") and pending_fk:
+        opts = state.get("pending_options", [])
+        chosen = decision.chosen_option if (decision and decision.chosen_option) else None
+        if not chosen:
+            for o in opts:
+                if o.lower() in raw_msg.lower() or raw_msg.lower() in o.lower():
+                    chosen = o
+                    break
+        if chosen:
+            collected = dict(state.get("collected_data", {}))
+            collected[pending_fk] = chosen
+            return {
+                "application_id": app_id,
+                "conversation_history": history,
+                "collected_data": collected,
+                "current_intent": "dropdown_decision",
+                "reply_source": source_tag,
+                "next_node": "handle_dropdown",
+            }
+
+    # Priority 5: Service identification if no service selected yet
+    if not state.get("selected_service"):
+        svc = (decision.target_service if decision and decision.target_service in sites else None) or detect_service_from_text(raw_msg, sites)
+        return {
+            "application_id": app_id,
+            "original_request": state.get("original_request") or safe_msg,
+            "conversation_history": history,
+            "selected_service": svc,
+            "current_intent": "identify_service",
+            "reply_source": source_tag,
+            "next_node": "identify_service",
+        }
+
+    # Priority 6: Extract non-sensitive entities for ongoing collection
+    collected = dict(state.get("collected_data", {}))
+    if decision and decision.extracted_fields:
+        for k, v in decision.extracted_fields.items():
+            if v and not any(f["field_key"] == k and f.get("sensitive") for f in schema):
+                collected[k] = v
+    regex_ext = extract_non_sensitive_entities(raw_msg, schema, pending_fk)
+    collected.update(regex_ext)
+
+    return {
+        "application_id": app_id,
+        "conversation_history": history,
+        "collected_data": collected,
+        "current_intent": "provide_info",
+        "reply_source": source_tag,
+        "next_node": "execute_form_action",
+    }
+
+
+async def identify_service(state: VoxSevaAgentState) -> dict[str, Any]:
+    svc = state.get("selected_service")
+    if not svc:
+        return {
+            "application_state": "Started",
+            "assistant_message": "Sure, I can help. Which service do you need—for example, Old Age Pension or Civic Grievance?",
+            "next_node": "update_application_status",
+        }
+    return {"application_state": "Collecting Information", "next_node": "inspect_website"}
+
+
+async def inspect_website_node(state: VoxSevaAgentState) -> dict[str, Any]:
+    svc = state.get("selected_service") or ""
+    res = await playwright_manager.inspect_site(svc, re_inspect=False)
+    if res.get("security_blocked"):
+        return {
+            "security_blocked": True,
+            "security_reason": res.get("security_reason"),
+            "latest_screenshot": res.get("latest_screenshot"),
+            "used_fallback": bool(res.get("used_fallback", False)),
+            "pending_input_type": "blocked",
+            "assistant_message": res.get("security_reason", "Portal requires manual completion."),
+            "next_node": "update_application_status",
+        }
+    if res.get("status") == "error" or not res.get("fields"):
+        return {
+            "selected_service": None,
+            "application_state": "Started",
+            "error_info": res.get("error", "Could not inspect portal fields."),
+            "assistant_message": f"Could not inspect the portal right now ({res.get('error', 'no fields found')}). Please try again.",
+            "next_node": "update_application_status",
+        }
+
+    fields = res.get("fields", [])
+    # Extract any entities already present in the initial request
+    collected = dict(state.get("collected_data", {}))
+    collected.update(extract_non_sensitive_entities(state.get("latest_user_message", ""), fields, None))
+
+    return {
+        "website_url": res.get("url_loaded", ""),
+        "website_inspection": res,
+        "detected_schema": fields,
+        "collected_data": collected,
+        "latest_screenshot": res.get("latest_screenshot"),
+        "used_fallback": bool(res.get("used_fallback", False)),
+        "next_node": "analyse_form",
+    }
+
+
+async def analyse_form(state: VoxSevaAgentState) -> dict[str, Any]:
+    schema = state.get("detected_schema", [])
+    analysis = analyse_form_requirements.invoke({"detected_schema": schema})
+    return {
+        "sensitive_fields": analysis.get("sensitive_fields", []),
+        "next_node": "execute_form_action" if state.get("collected_data") else "determine_next_action",
+    }
+
+
+async def handle_correction(state: VoxSevaAgentState) -> dict[str, Any]:
+    corr = state.get("correction_request") or {}
+    fk = corr.get("field_key")
+    new_val = corr.get("new_value")
+    schema = state.get("detected_schema", [])
+
+    if not fk:
+        msg = clarify_user_response.invoke(
+            {"ambiguous_text": state.get("latest_user_message", ""), "candidate_fields": [f["field_key"] for f in schema]}
+        )
+        return {"assistant_message": msg, "next_node": "update_application_status"}
+
+    fmeta = next((f for f in schema if f["field_key"] == fk), None)
+    if fmeta and fmeta.get("sensitive"):
+        return {
+            "pending_field_key": fk,
+            "pending_input_type": "sensitive",
+            "application_state": "Awaiting User Input",
+            "user_verbal_confirmed": False,
+            "assistant_message": f"No problem. Please enter your updated {fmeta['label']} manually in the secure field below.",
+            "next_node": "update_application_status",
+        }
+
+    if new_val:
+        res = handle_user_correction.invoke(
+            {"collected_data": state.get("collected_data", {}), "field_key": fk, "new_value": new_val}
+        )
+        return {
+            "collected_data": res["collected_data"],
+            "corrected_data": {fk: new_val},
+            "user_verbal_confirmed": False,
+            "assistant_message": f"No problem. I have updated your {fk.replace('_', ' ')} to {new_val}. ",
+            "next_node": "execute_form_action",
+        }
+
+    return {
+        "pending_field_key": fk,
+        "pending_input_type": "text",
+        "user_verbal_confirmed": False,
+        "assistant_message": f"Sure, what should I update your {fk.replace('_', ' ')} to?",
+        "next_node": "update_application_status",
+    }
+
+
+async def handle_checkbox(state: VoxSevaAgentState) -> dict[str, Any]:
+    fk = state.get("pending_field_key")
+    decisions = state.get("checkbox_decisions", {})
+    schema = state.get("detected_schema", [])
+    fmeta = next((f for f in schema if f["field_key"] == fk), None)
+    svc = state.get("selected_service") or ""
+
+    if fmeta and fk in decisions:
+        res = await playwright_manager.interact_fields(
+            svc,
+            [
+                {
+                    "field_key": fk,
+                    "selector": fmeta.get("selector", ""),
+                    "input_type": "checkbox",
+                    "value": "true" if decisions[fk] else "false",
+                    "frame_index": int(fmeta.get("frame_index", 0)),
+                }
+            ],
+        )
+        return {
+            "latest_screenshot": res.get("latest_screenshot") or state.get("latest_screenshot"),
+            "next_node": "determine_next_action",
+        }
+    return {"next_node": "determine_next_action"}
+
+
+async def handle_dropdown(state: VoxSevaAgentState) -> dict[str, Any]:
+    return {"next_node": "execute_form_action"}
+
+
+async def execute_form_action(state: VoxSevaAgentState) -> dict[str, Any]:
+    svc = state.get("selected_service")
+    schema = state.get("detected_schema", [])
+    collected = state.get("collected_data", {})
+    session_id = state.get("session_id", "")
+
+    if not svc or not schema:
+        return {"next_node": "determine_next_action"}
+
+    actions: list[dict[str, Any]] = []
+    for f in schema:
+        fk = f["field_key"]
+        itype = f.get("input_type", "text")
+        if itype in ("file", "checkbox"):
+            continue
+        val = get_sensitive_value(session_id, fk) if f.get("sensitive") else collected.get(fk)
+        if val:
+            actions.append(
+                {
+                    "field_key": fk,
+                    "selector": f.get("selector", ""),
+                    "input_type": itype,
+                    "value": str(val),
+                    "frame_index": int(f.get("frame_index", 0)),
+                }
+            )
+
+    if actions:
+        res = await playwright_manager.interact_fields(svc, actions)
+        return {
+            "latest_screenshot": res.get("latest_screenshot") or state.get("latest_screenshot"),
+            "used_fallback": bool(res.get("used_fallback", state.get("used_fallback", False))),
+            "tool_results": res.get("results", []),
+            "next_node": "determine_next_action",
+        }
+    return {"next_node": "determine_next_action"}
+
+
+async def determine_next_action(state: VoxSevaAgentState) -> dict[str, Any]:
+    """Inspect remaining missing/invalid fields and decide the next question or review."""
+    iters = int(state.get("iteration_count", 0)) + 1
+    if iters > MAX_AGENT_ITERATIONS:
+        return {
+            "iteration_count": iters,
+            "assistant_message": "Let's pause here so you can review or continue manually.",
+            "next_node": "update_application_status",
+        }
+
+    session_id = state.get("session_id", "")
+    schema = state.get("detected_schema", [])
+    collected = state.get("collected_data", {})
+    decisions = state.get("checkbox_decisions", {})
+    sens_provided = get_sensitive_keys(session_id)
+
+    completion = check_form_completion.invoke(
+        {
+            "session_id": session_id,
+            "detected_schema": schema,
+            "collected_data": collected,
+            "checkbox_decisions": decisions,
+        }
+    )
+    missing = completion.get("missing_fields", [])
+    invalid = completion.get("invalid_fields", {})
+    prefix = state.get("assistant_message", "") if state.get("current_intent") == "correction" else ""
+
+    if invalid:
+        bad_fk, err_txt = next(iter(invalid.items()))
+        return {
+            "iteration_count": iters,
+            "sensitive_fields_provided": sens_provided,
+            "missing_fields": missing,
+            "pending_field_key": bad_fk,
+            "pending_input_type": "sensitive" if any(f["field_key"] == bad_fk and f.get("sensitive") for f in schema) else "text",
+            "assistant_message": f"{prefix}{err_txt} Please provide a valid {bad_fk.replace('_', ' ')}.",
+            "next_node": "update_application_status",
+        }
+
+    if not missing:
+        return {
+            "iteration_count": iters,
+            "sensitive_fields_provided": sens_provided,
+            "missing_fields": [],
+            "pending_field_key": None,
+            "next_node": "prepare_review",
+        }
+
+    next_fk = missing[0]
+    fmeta = next((f for f in schema if f["field_key"] == next_fk), None)
+    if not fmeta:
+        return {"iteration_count": iters, "next_node": "prepare_review"}
+
+    q_hist = list(state.get("question_history", []))
+    prev_fk = state.get("pending_field_key")
+    if prev_fk and prev_fk != next_fk and prev_fk not in q_hist:
+        q_hist.append(prev_fk)
+
+    itype = fmeta.get("input_type", "text")
+    if itype == "checkbox":
+        cb_list = inspect_checkbox_options.invoke({"detected_schema": schema})
+        cb_info = next((c for c in cb_list if c["field_key"] == next_fk), {"field_key": next_fk, "label": fmeta["label"]})
+        q_txt = request_checkbox_confirmation.invoke({"field_label": fmeta["label"], "required": bool(fmeta.get("required"))})
+        return {
+            "iteration_count": iters,
+            "sensitive_fields_provided": sens_provided,
+            "missing_fields": missing,
+            "question_history": q_hist,
+            "pending_field_key": next_fk,
+            "pending_input_type": "checkbox",
+            "pending_checkbox": cb_info,
+            "pending_options": [],
+            "application_state": "Awaiting User Input",
+            "assistant_message": f"{prefix}{q_txt}",
+            "next_node": "update_application_status",
+        }
+
+    if itype in ("select", "radio"):
+        dd = inspect_dropdown_options.invoke({"detected_schema": schema, "field_key": next_fk})
+        opts = dd.get("options", [])
+        q_txt = ask_user.invoke({"field_label": fmeta["label"], "field_key": next_fk, "sensitive": False, "options": opts})
+        return {
+            "iteration_count": iters,
+            "sensitive_fields_provided": sens_provided,
+            "missing_fields": missing,
+            "question_history": q_hist,
+            "pending_field_key": next_fk,
+            "pending_input_type": "dropdown" if itype == "select" else "radio",
+            "pending_options": opts,
+            "pending_checkbox": None,
+            "application_state": "Collecting Information",
+            "assistant_message": f"{prefix}{q_txt}",
+            "next_node": "update_application_status",
+        }
+
+    if fmeta.get("sensitive"):
+        why = SENSITIVE_WHY_EXPLANATIONS.get(next_fk, f"Your {fmeta['label']} is required.")
+        q_txt = ask_user.invoke({"field_label": fmeta["label"], "field_key": next_fk, "sensitive": True})
+        return {
+            "iteration_count": iters,
+            "sensitive_fields_provided": sens_provided,
+            "missing_fields": missing,
+            "question_history": q_hist,
+            "pending_field_key": next_fk,
+            "pending_input_type": "sensitive",
+            "pending_options": [],
+            "pending_checkbox": None,
+            "application_state": "Awaiting User Input",
+            "assistant_message": f"{prefix}{why} {q_txt}",
+            "next_node": "update_application_status",
+        }
+
+    q_txt = ask_user.invoke({"field_label": fmeta["label"], "field_key": next_fk, "sensitive": False})
+    return {
+        "iteration_count": iters,
+        "sensitive_fields_provided": sens_provided,
+        "missing_fields": missing,
+        "question_history": q_hist,
+        "pending_field_key": next_fk,
+        "pending_input_type": "text",
+        "pending_options": [],
+        "pending_checkbox": None,
+        "application_state": "Collecting Information",
+        "assistant_message": f"{prefix}{q_txt}",
+        "next_node": "update_application_status",
+    }
+
+
+async def prepare_review(state: VoxSevaAgentState) -> dict[str, Any]:
+    summary = prepare_application_review.invoke(
+        {
+            "session_id": state.get("session_id", ""),
+            "detected_schema": state.get("detected_schema", []),
+            "collected_data": state.get("collected_data", {}),
+            "checkbox_decisions": state.get("checkbox_decisions", {}),
+        }
+    )
+    return {
+        "review_summary": summary,
+        "application_state": "Ready for Review",
+        "pending_input_type": "review",
+        "assistant_message": (
+            "All required fields are filled and ready for your review. "
+            "Please check the summary, say or type 'Yes, submit', and click 'Confirm and Submit'."
+        ),
+        "next_node": "await_user_confirmation",
+    }
+
+
+async def await_user_confirmation(state: VoxSevaAgentState) -> dict[str, Any]:
+    return {"next_node": "update_application_status"}
+
+
+async def update_application_status(state: VoxSevaAgentState) -> dict[str, Any]:
+    history = list(state.get("conversation_history", []))
+    msg = state.get("assistant_message", "")
+    if msg:
+        history.append({"role": "assistant", "text": redact_sensitive_from_text(msg)})
+    return {"conversation_history": history, "iteration_count": 0}
+
+
+def _route_next(state: VoxSevaAgentState) -> str:
+    return state.get("next_node") or "update_application_status"
+
+
+def build_voxseva_graph():
+    builder = StateGraph(VoxSevaAgentState)
+    builder.add_node("understand_user_request", understand_user_request)
+    builder.add_node("identify_service", identify_service)
+    builder.add_node("inspect_website", inspect_website_node)
+    builder.add_node("analyse_form", analyse_form)
+    builder.add_node("handle_correction", handle_correction)
+    builder.add_node("handle_checkbox", handle_checkbox)
+    builder.add_node("handle_dropdown", handle_dropdown)
+    builder.add_node("execute_form_action", execute_form_action)
+    builder.add_node("determine_next_action", determine_next_action)
+    builder.add_node("prepare_review", prepare_review)
+    builder.add_node("await_user_confirmation", await_user_confirmation)
+    builder.add_node("update_application_status", update_application_status)
+
+    builder.add_edge(START, "understand_user_request")
+    builder.add_conditional_edges("understand_user_request", _route_next)
+    builder.add_conditional_edges("identify_service", _route_next)
+    builder.add_conditional_edges("inspect_website", _route_next)
+    builder.add_conditional_edges("analyse_form", _route_next)
+    builder.add_conditional_edges("handle_correction", _route_next)
+    builder.add_conditional_edges("handle_checkbox", _route_next)
+    builder.add_conditional_edges("handle_dropdown", _route_next)
+    builder.add_conditional_edges("execute_form_action", _route_next)
+    builder.add_conditional_edges("determine_next_action", _route_next)
+    builder.add_conditional_edges("prepare_review", _route_next)
+    builder.add_conditional_edges("await_user_confirmation", _route_next)
+    builder.add_edge("update_application_status", END)
+
+    return builder.compile(checkpointer=_checkpointer)
+
+
+voxseva_graph = build_voxseva_graph()
