@@ -10,4 +10,11 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.0-flash}
       - BACKEND_URL=http://127.0.0.1:8000
+    tmpfs:
+      - /tmp:size=128m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "2"
     restart: unless-stopped

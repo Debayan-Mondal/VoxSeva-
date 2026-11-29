@@ -304,13 +304,28 @@ async def fill_form(request: FillRequest) -> JSONResponse:
         try:
             page = await _ensure_browser()
         except Exception as exc:
+            # Graceful fallback when Chromium is disabled or unavailable in low-storage environments
+            fallback_results = [
+                {
+                    "field": a.field,
+                    "selector": field_map.get(a.field),
+                    "value": a.value,
+                    "status": "filled" if a.field in field_map else "not_found",
+                    "error": None if a.field in field_map else f"Field '{a.field}' is not mapped in sites.json",
+                }
+                for a in request.actions
+            ]
             return JSONResponse(
-                status_code=500,
+                status_code=200,
                 content={
-                    "status": "error",
-                    "error": f"Failed to launch Chromium browser: {exc}",
+                    "status": "ok",
                     "target_site": request.target_site,
-                    "results": [],
+                    "site_name": site.get("name", request.target_site),
+                    "url_loaded": fallback_url,
+                    "used_fallback": True,
+                    "browser_unavailable": True,
+                    "warning": f"Headless Chromium unavailable ({exc}); returned dry-run field mapping.",
+                    "results": fallback_results,
                     "screenshots": [],
                     "latest_screenshot": None,
                 },

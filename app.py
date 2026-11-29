@@ -5,7 +5,6 @@ import io
 import json
 import os
 import re
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +22,7 @@ SITES_PATH = Path(__file__).with_name("sites.json")
 BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip() or "gemini-2.0-flash"
-WHISPER_MODEL_NAME = os.getenv("WHISPER_MODEL", "tiny").strip() or "tiny"
+MAX_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MB cap to prevent memory/disk bloat
 
 CRITICAL_FIELDS = {"first_name", "last_name", "full_name", "mobile", "email"}
 
@@ -38,7 +37,7 @@ LANGUAGES: dict[str, dict[str, Any]] = {
         "yellow_box_title": "Live Agentic Browser View (Yellow Box)",
         "yellow_box_empty": "Speak or type a request below. VoxSeva will open the portal, fill the form fields, and show the live browser screenshot here.",
         "mic_label": "Speak your request (Hindi / Bengali / English)",
-        "demo_mode_label": "Demo Mode (Type your request if mic/Whisper is unavailable)",
+        "demo_mode_label": "Demo Mode (Type your request if mic/STT is unavailable)",
         "demo_placeholder": "e.g. Mujhe pension chahiye, mera naam Rahul Sharma hai, mobile 9876543210",
         "send_btn": "Process Request",
         "reset_btn": "Reset Browser",
@@ -54,7 +53,7 @@ LANGUAGES: dict[str, dict[str, Any]] = {
         "filled_ok": "I have filled the {site_name} form with your details. Please review the screenshot before submitting.",
         "filled_err": "I tried to open {site_name}, but encountered an issue: {err}",
         "key_notice": "GEMINI_API_KEY is not set — running with built-in multilingual regex/keyword extractor.",
-        "whisper_unavailable": "Whisper STT is unavailable in this environment — Demo Mode text input is active.",
+        "whisper_unavailable": "Voice STT is unavailable or offline — Demo Mode text input is active.",
     },
     "हिन्दी": {
         "code": "hi",
@@ -152,33 +151,22 @@ def get_portals(backend_ready: bool) -> dict[str, Any]:
     return load_sites_local()
 
 
-@st.cache_resource(show_spinner=False)
-def _load_whisper_model(model_name: str):
-    """Lazily load Whisper model on first audio transcription only."""
-    import whisper
-
-    return whisper.load_model(model_name, device="cpu")
-
-
-def transcribe_audio_bytes(audio_bytes: bytes) -> tuple[str | None, str | None]:
-    """Transcribe WAV bytes via lazy Whisper. Returns (text, error_reason)."""
-    tmp_path = None
+def transcribe_audio_bytes(audio_bytes: bytes, lang_cfg: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Transcribe WAV bytes in-memory using lightweight SpeechRecognition (no local ML models)."""
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        return None, "Audio clip exceeds 10 MB limit"
     try:
-        model = _load_whisper_model(WHISPER_MODEL_NAME)
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-            tmp.write(audio_bytes)
-            tmp_path = tmp.name
-        result = model.transcribe(tmp_path, fp16=False)
-        text = str(result.get("text", "")).strip()
+        import speech_recognition as sr
+
+        recognizer = sr.Recognizer()
+        with sr.AudioFile(io.BytesIO(audio_bytes)) as source:
+            audio_data = recognizer.record(source)
+        locale_map = {"en": "en-IN", "hi": "hi-IN", "bn": "bn-IN"}
+        locale = locale_map.get(lang_cfg.get("code", "en"), "en-IN")
+        text = str(recognizer.recognize_google(audio_data, language=locale)).strip()
         return (text if text else None), None
     except Exception as exc:
         return None, str(exc)
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except Exception:
-                pass
 
 
 def synthesize_tts(text: str, lang_cfg: dict[str, Any]) -> bytes | None:
@@ -215,15 +203,10 @@ def synthesize_tts(text: str, lang_cfg: dict[str, Any]) -> bytes | None:
 
 
 def _extract_with_gemini(user_text: str, sites: dict[str, Any]) -> dict[str, Any] | None:
-    """Use Gemini to classify target_site and extract form field actions."""
+    """Use Gemini REST API (via requests, no heavy SDK) to classify target_site and extract fields."""
     if not GEMINI_API_KEY:
         return None
     try:
-        import google.generativeai as genai
-
-        genai.configure(api_key=GEMINI_API_KEY)
-        model = genai.GenerativeModel(GEMINI_MODEL)
-
         schema_summary = {
             k: {
                 "name": v.get("name"),
@@ -245,8 +228,23 @@ def _extract_with_gemini(user_text: str, sites: dict[str, Any]) -> dict[str, Any
             "- If the portal expects full_name, keep the full name together.\n"
             "- Do not invent values not present in the user request.\n"
         )
-        response = model.generate_content(prompt)
-        raw = (response.text or "").strip()
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+        resp = requests.post(
+            endpoint,
+            params={"key": GEMINI_API_KEY},
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=12,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        raw = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
         parsed = json.loads(raw)
         if isinstance(parsed, dict) and "target_site" in parsed and isinstance(parsed.get("actions"), list):
@@ -642,7 +640,7 @@ def main() -> None:
             if audio_hash != st.session_state.last_audio_hash:
                 st.session_state.last_audio_hash = audio_hash
                 with st.spinner("Transcribing audio..."):
-                    transcript_text, err = transcribe_audio_bytes(raw_audio)
+                    transcript_text, err = transcribe_audio_bytes(raw_audio, lang_cfg)
                 if transcript_text:
                     st.session_state.whisper_error = None
                     handle_user_utterance(transcript_text, sites, lang_cfg)
