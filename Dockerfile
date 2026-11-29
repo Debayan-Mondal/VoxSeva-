@@ -10,8 +10,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# 1. Install minimal system utility needed for healthcheck
-RUN apt-get update && apt-get install -y --no-install-recommends curl \
+# 1. Install minimal utilities and Playwright runtime dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends curl libatomic1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
@@ -29,5 +29,8 @@ COPY sites.json backend.py app.py start.sh ./
 RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
 
 EXPOSE 8000 8501
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
+    CMD curl -fsS http://127.0.0.1:8501/_stcore/health >/dev/null || exit 1
 
 CMD ["bash", "./start.sh"]

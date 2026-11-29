@@ -17,6 +17,26 @@ Then open **http://localhost:3000** in your browser.
 
 > No `.env` file or `GEMINI_API_KEY` is required to boot and demo VoxSeva. To optionally enable Gemini extraction, set `GEMINI_API_KEY` in your shell or `.env` (see `.env.example`).
 
+### Run after cloning
+
+```bash
+git clone <your-repository-url>
+cd VoxSeva-
+cp .env.example .env
+docker compose up --build
+```
+
+The `.env` file is optional. If Docker is unavailable, the app can be run directly:
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 -m playwright install chromium
+chmod +x start.sh
+./start.sh
+```
+
+Then open **http://localhost:8501**.
+
 ## GitHub Codespaces Storage Optimization
 This project is optimized to stay well under Codespaces' 32 GB disk limit:
 - Uses `python:3.11-slim` instead of the multi-GB Playwright Ubuntu base image.

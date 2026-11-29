@@ -1,14 +1,27 @@
 #!/usr/bin/env bash
-set -u
+set -Eeuo pipefail
 
-echo "[VoxSeva] Starting FastAPI backend on port 8000..."
-python3 -m uvicorn backend:app --host 0.0.0.0 --port 8000 &
+BACKEND_PORT="${BACKEND_PORT:-8000}"
+STREAMLIT_PORT="${STREAMLIT_PORT:-8501}"
+BACKEND_PID=""
+
+cleanup() {
+  if [ -n "$BACKEND_PID" ] && kill -0 "$BACKEND_PID" >/dev/null 2>&1; then
+    kill "$BACKEND_PID" >/dev/null 2>&1 || true
+    wait "$BACKEND_PID" >/dev/null 2>&1 || true
+  fi
+}
+
+trap cleanup EXIT INT TERM
+
+echo "[VoxSeva] Starting FastAPI backend on port ${BACKEND_PORT}..."
+python3 -m uvicorn backend:app --host 0.0.0.0 --port "${BACKEND_PORT}" &
 BACKEND_PID=$!
 
 echo "[VoxSeva] Waiting for backend /health (timeout: 15s)..."
 READY=0
 for i in $(seq 1 15); do
-  if curl -sf http://127.0.0.1:8000/health >/dev/null 2>&1; then
+  if curl -sf "http://127.0.0.1:${BACKEND_PORT}/health" >/dev/null 2>&1; then
     echo "[VoxSeva] Backend is ready."
     READY=1
     break
@@ -24,8 +37,8 @@ if [ "$READY" -eq 0 ]; then
   echo "[VoxSeva] Backend did not respond within timeout; starting Streamlit anyway."
 fi
 
-echo "[VoxSeva] Starting Streamlit frontend on port 8501..."
-exec python3 -m streamlit run app.py \
-  --server.port 8501 \
+echo "[VoxSeva] Starting Streamlit frontend on port ${STREAMLIT_PORT}..."
+python3 -m streamlit run app.py \
+  --server.port "${STREAMLIT_PORT}" \
   --server.address 0.0.0.0 \
   --server.headless true
