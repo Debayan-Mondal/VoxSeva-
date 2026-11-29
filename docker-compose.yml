@@ -3,7 +3,6 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-      network: host
     container_name: voxseva-app
     ports:
       - "3000:8501"
