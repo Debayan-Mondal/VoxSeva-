@@ -2,7 +2,7 @@
 set -u
 
 echo "[VoxSeva] Starting FastAPI backend on port 8000..."
-uvicorn backend:app --host 0.0.0.0 --port 8000 &
+python3 -m uvicorn backend:app --host 0.0.0.0 --port 8000 &
 BACKEND_PID=$!
 
 echo "[VoxSeva] Waiting for backend /health (timeout: 15s)..."
@@ -25,7 +25,7 @@ if [ "$READY" -eq 0 ]; then
 fi
 
 echo "[VoxSeva] Starting Streamlit frontend on port 8501..."
-exec streamlit run app.py \
+exec python3 -m streamlit run app.py \
   --server.port 8501 \
   --server.address 0.0.0.0 \
   --server.headless true
