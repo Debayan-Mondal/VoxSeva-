@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any
@@ -192,15 +193,21 @@ def init_session_state() -> None:
 
 
 def _apply_agent_response(data: dict[str, Any], sites: dict[str, Any]) -> None:
-    lang_cfg = LANGUAGES[st.session_state.language]
+    pref_lang = data.get("preferred_language") or st.session_state.language
+    lang_cfg = LANGUAGES.get(pref_lang, LANGUAGES[st.session_state.language])
     st.session_state.agent_state = data
     msg = data.get("assistant_message", "")
+    speech_txt = data.get("speech_text") or msg
+    if re.search(r"[\u0900-\u097F]", speech_txt):
+        lang_cfg = LANGUAGES["हिन्दी"]
+    elif re.search(r"[\u0980-\u09FF]", speech_txt):
+        lang_cfg = LANGUAGES["বাংলা"]
     st.session_state.reply_text = msg
     st.session_state.reply_source = data.get("reply_source", "")
     if data.get("latest_screenshot"):
         st.session_state.last_screenshot = data["latest_screenshot"]
     st.session_state.used_fallback = bool(data.get("used_fallback", False))
-    st.session_state.audio_bytes = synthesize_tts(msg, lang_cfg, slow=st.session_state.speak_slowly)
+    st.session_state.audio_bytes = synthesize_tts(speech_txt, lang_cfg, slow=st.session_state.speak_slowly)
 
     svc = data.get("selected_service")
     if svc:
@@ -436,6 +443,19 @@ def main() -> None:
                         st.rerun()
                     else:
                         st.error(r.json().get("error", "Validation failed."))
+
+        # 1.5. Spoken Email Confirmation + Manual Fallback
+        elif pending_type == "email_confirm":
+            cand = agent_state.get("pending_email_candidate", "")
+            with st.container(border=True):
+                st.markdown(f"### ✉ Confirm Email Address: `{cand}`")
+                ec1, ec2 = st.columns(2)
+                if ec1.button("Yes, Correct", type="primary", use_container_width=True):
+                    send_turn_to_backend("Yes", sites)
+                    st.rerun()
+                if ec2.button("No, Re-enter", use_container_width=True):
+                    send_turn_to_backend("No", sites)
+                    st.rerun()
 
         # 2. Explicit Checkbox Confirmation (Yes/No)
         elif pending_type == "checkbox" and pending_fk:

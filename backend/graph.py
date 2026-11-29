@@ -10,12 +10,15 @@ from assistant import (
     detect_control_command,
     detect_correction_intent,
     detect_service_from_text,
+    detect_user_language,
     extract_non_sensitive_entities,
     is_question_or_info_request,
+    is_valid_email,
+    normalize_spoken_email,
     redact_sensitive_from_text,
 )
 from backend.browser import load_sites, playwright_manager
-from backend.llm import reason_with_langchain_llm
+from backend.llm import format_speech_text, reason_with_langchain_llm
 from backend.state import VoxSevaAgentState, get_sensitive_keys, get_sensitive_value
 from backend.tools import (
     analyse_form_requirements,
@@ -30,7 +33,12 @@ from backend.tools import (
 )
 
 MAX_AGENT_ITERATIONS = 8
+MAX_FIELD_RETRIES = 2
 _checkpointer = MemorySaver()
+
+
+def _msg(lang: str, en: str, hi: str) -> str:
+    return hi if lang == "हिन्दी" else en
 
 
 def _build_state_summary(state: VoxSevaAgentState) -> dict[str, Any]:
@@ -75,6 +83,7 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
     schema = state.get("detected_schema", [])
     pending_fk = state.get("pending_field_key")
     pending_type = state.get("pending_input_type", "text")
+    pref_lang = detect_user_language(raw_msg, state.get("preferred_language") or state.get("language") or "English")
 
     # Guard: already submitted
     if state.get("application_state") == "Submitted":
@@ -199,6 +208,62 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
             "next_node": "update_application_status",
         }
 
+    # Priority 2.5: Pending spoken email confirmation ('Is oneeka@gmail.com correct?')
+    if pending_type == "email_confirm" and state.get("pending_email_candidate"):
+        candidate = state["pending_email_candidate"]
+        low = raw_msg.lower()
+        if any(w in low for w in ("yes", "yeah", "correct", "right", "ok", "okay", "हाँ", "सही", "ठीक", "হ্যাঁ")):
+            collected = dict(state.get("collected_data", {}))
+            collected["email"] = candidate
+            return {
+                "application_id": app_id,
+                "preferred_language": pref_lang,
+                "conversation_history": history,
+                "collected_data": collected,
+                "pending_email_candidate": None,
+                "pending_input_type": "text",
+                "current_intent": "email_confirmed",
+                "assistant_message": _msg(
+                    pref_lang,
+                    f"Thank you. Your email address {candidate} has been updated. ",
+                    f"धन्यवाद। आपका ईमेल पता {candidate} अपडेट कर दिया गया है। ",
+                ),
+                "next_node": "execute_form_action",
+            }
+        if any(w in low for w in ("no", "nope", "wrong", "incorrect", "नहीं", "गलत", "না")):
+            return {
+                "application_id": app_id,
+                "preferred_language": pref_lang,
+                "conversation_history": history,
+                "pending_email_candidate": None,
+                "pending_field_key": "email",
+                "pending_input_type": "text",
+                "current_intent": "email_rejected",
+                "assistant_message": _msg(
+                    pref_lang,
+                    "No problem. Please speak or type your email address again.",
+                    "कोई बात नहीं। कृपया अपना ईमेल पता दोबारा बोलें या लिखें।",
+                ),
+                "next_node": "update_application_status",
+            }
+        # User may have spoken a corrected email directly
+        retry_email = normalize_spoken_email(raw_msg, allow_bare_words=True)
+        if retry_email and is_valid_email(retry_email):
+            return {
+                "application_id": app_id,
+                "preferred_language": pref_lang,
+                "conversation_history": history,
+                "pending_email_candidate": retry_email,
+                "pending_field_key": "email",
+                "pending_input_type": "email_confirm",
+                "assistant_message": _msg(
+                    pref_lang,
+                    f"I understood your email address as {retry_email}. Is that correct?",
+                    f"मैंने आपका ईमेल पता {retry_email} समझा है। क्या यह सही है?",
+                ),
+                "next_node": "update_application_status",
+            }
+
     # Priority 3: Pending checkbox decision
     if pending_type == "checkbox" and pending_fk:
         low = raw_msg.lower()
@@ -244,6 +309,7 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
         svc = (decision.target_service if decision and decision.target_service in sites else None) or detect_service_from_text(raw_msg, sites)
         return {
             "application_id": app_id,
+            "preferred_language": pref_lang,
             "original_request": state.get("original_request") or safe_msg,
             "conversation_history": history,
             "selected_service": svc,
@@ -252,7 +318,42 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
             "next_node": "identify_service",
         }
 
-    # Priority 6: Extract non-sensitive entities for ongoing collection
+    # Priority 6: Spoken email normalization + confirmation before committing
+    if pending_fk == "email":
+        norm_email = normalize_spoken_email(raw_msg, allow_bare_words=True)
+        if norm_email and is_valid_email(norm_email):
+            return {
+                "application_id": app_id,
+                "preferred_language": pref_lang,
+                "conversation_history": history,
+                "pending_email_candidate": norm_email,
+                "pending_field_key": "email",
+                "pending_input_type": "email_confirm",
+                "current_intent": "email_confirm",
+                "reply_source": source_tag,
+                "assistant_message": _msg(
+                    pref_lang,
+                    f"I understood your email address as {norm_email}. Is that correct?",
+                    f"मैंने आपका ईमेल पता {norm_email} समझा है। क्या यह सही है?",
+                ),
+                "next_node": "update_application_status",
+            }
+        return {
+            "application_id": app_id,
+            "preferred_language": pref_lang,
+            "conversation_history": history,
+            "pending_field_key": "email",
+            "pending_input_type": "text",
+            "current_intent": "clarify_email",
+            "assistant_message": _msg(
+                pref_lang,
+                "I could not interpret a valid email address. Please say it again (for example, name at gmail dot com) or type it manually.",
+                "मैं सही ईमेल पता नहीं समझ पाया। कृपया दोबारा बोलें (जैसे name at gmail dot com) या नीचे टाइप करें।",
+            ),
+            "next_node": "update_application_status",
+        }
+
+    # Priority 7: Extract non-sensitive entities for ongoing collection
     collected = dict(state.get("collected_data", {}))
     if decision and decision.extracted_fields:
         for k, v in decision.extracted_fields.items():
@@ -263,6 +364,7 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
 
     return {
         "application_id": app_id,
+        "preferred_language": pref_lang,
         "conversation_history": history,
         "collected_data": collected,
         "current_intent": "provide_info",
@@ -434,12 +536,17 @@ async def execute_form_action(state: VoxSevaAgentState) -> dict[str, Any]:
     if actions:
         res = await playwright_manager.interact_fields(svc, actions)
         updated_schema = schema
-        if any(a["input_type"] in ("select", "radio") for a in actions) and not res.get("browser_unavailable"):
+        if not res.get("browser_unavailable"):
             re_res = await playwright_manager.inspect_site(svc, re_inspect=True)
             if re_res.get("fields"):
                 updated_schema = re_res["fields"]
+        valid_keys = {f["field_key"] for f in updated_schema}
+        pruned_collected = {k: v for k, v in collected.items() if k in valid_keys} if valid_keys else collected
+        verified = await playwright_manager.verify_field_values(updated_schema)
         return {
             "detected_schema": updated_schema,
+            "collected_data": pruned_collected,
+            "verified_field_values": verified,
             "latest_screenshot": res.get("latest_screenshot") or state.get("latest_screenshot"),
             "used_fallback": bool(res.get("used_fallback", state.get("used_fallback", False))),
             "tool_results": res.get("results", []),
@@ -578,6 +685,7 @@ async def determine_next_action(state: VoxSevaAgentState) -> dict[str, Any]:
 
 
 async def prepare_review(state: VoxSevaAgentState) -> dict[str, Any]:
+    pref_lang = state.get("preferred_language") or state.get("language") or "English"
     summary = prepare_application_review.invoke(
         {
             "session_id": state.get("session_id", ""),
@@ -590,9 +698,10 @@ async def prepare_review(state: VoxSevaAgentState) -> dict[str, Any]:
         "review_summary": summary,
         "application_state": "Ready for Review",
         "pending_input_type": "review",
-        "assistant_message": (
-            "All required fields are filled and ready for your review. "
-            "Please check the summary, say or type 'Yes, submit', and click 'Confirm and Submit'."
+        "assistant_message": _msg(
+            pref_lang,
+            "All required fields are filled and ready for your review. Please check the summary, say or type 'Yes, submit', and click 'Confirm and Submit'.",
+            "सभी आवश्यक विवरण भर दिए गए हैं और समीक्षा के लिए तैयार हैं। कृपया विवरण जांचें, 'हाँ, जमा करें' बोलें या लिखें, और 'Confirm and Submit' पर क्लिक करें।",
         ),
         "next_node": "await_user_confirmation",
     }
@@ -605,9 +714,11 @@ async def await_user_confirmation(state: VoxSevaAgentState) -> dict[str, Any]:
 async def update_application_status(state: VoxSevaAgentState) -> dict[str, Any]:
     history = list(state.get("conversation_history", []))
     msg = state.get("assistant_message", "")
+    pref_lang = state.get("preferred_language") or state.get("language") or "English"
+    speech_ready = format_speech_text(msg, pref_lang) if msg else ""
     if msg:
         history.append({"role": "assistant", "text": redact_sensitive_from_text(msg)})
-    return {"conversation_history": history, "iteration_count": 0}
+    return {"conversation_history": history, "speech_text": speech_ready, "iteration_count": 0}
 
 
 def _route_next(state: VoxSevaAgentState) -> str:

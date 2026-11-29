@@ -74,13 +74,16 @@ class AgentTurnResponse(BaseModel):
     session_id: str
     application_id: str
     assistant_message: str
+    speech_text: str = ""
+    preferred_language: str = "English"
     reply_source: str = ""
     application_state: str
     selected_service: str | None = None
     pending_field_key: str | None = None
-    pending_input_type: Literal["text", "sensitive", "checkbox", "dropdown", "radio", "review", "submitted", "blocked"] = "text"
+    pending_input_type: Literal["text", "sensitive", "checkbox", "dropdown", "radio", "email_confirm", "review", "submitted", "blocked"] = "text"
     pending_options: list[str] = Field(default_factory=list)
     pending_checkbox: dict[str, Any] | None = None
+    pending_email_candidate: str | None = None
     collected_data: dict[str, str] = Field(default_factory=dict)
     sensitive_fields_provided: list[str] = Field(default_factory=list)
     detected_schema: list[dict[str, Any]] = Field(default_factory=list)
@@ -135,6 +138,13 @@ class VoxSevaAgentState(TypedDict, total=False):
     security_reason: str | None
     document_consent: bool
     assistant_message: str
+    speech_text: str
+    preferred_language: str
+    pending_email_candidate: str | None
+    field_retry_counts: dict[str, int]
+    last_schema_signature: str
+    unchanged_loop_count: int
+    verified_field_values: dict[str, str]
     reply_source: str
     next_node: str
     iteration_count: int

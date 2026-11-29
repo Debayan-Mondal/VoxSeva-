@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from assistant import validate_sensitive_value
 from backend.browser import load_sites, playwright_manager, render_mock_form_html
 from backend.graph import determine_next_action, prepare_review, voxseva_graph
+from backend.llm import format_speech_text
 from backend.state import (
     AgentSubmitRequest,
     AgentTurnRequest,
@@ -47,12 +48,17 @@ app = FastAPI(title="VoxSeva LangGraph Agentic Backend", version="3.0.0", lifesp
 
 def _to_turn_response(session_id: str, state: dict[str, Any]) -> AgentTurnResponse:
     p_type = state.get("pending_input_type", "text")
-    if p_type not in ("text", "sensitive", "checkbox", "dropdown", "radio", "review", "submitted", "blocked"):
+    if p_type not in ("text", "sensitive", "checkbox", "dropdown", "radio", "email_confirm", "review", "submitted", "blocked"):
         p_type = "text"
+    pref_lang = state.get("preferred_language") or state.get("language") or "English"
+    msg = state.get("assistant_message", "")
+    speech_txt = state.get("speech_text") or (format_speech_text(msg, pref_lang) if msg else "")
     return AgentTurnResponse(
         session_id=session_id,
         application_id=state.get("application_id") or f"APP-{uuid.uuid4().hex[:6].upper()}",
-        assistant_message=state.get("assistant_message", ""),
+        assistant_message=msg,
+        speech_text=speech_txt,
+        preferred_language=pref_lang,
         reply_source=state.get("reply_source", ""),
         application_state=state.get("application_state", "Started"),
         selected_service=state.get("selected_service"),
@@ -60,6 +66,7 @@ def _to_turn_response(session_id: str, state: dict[str, Any]) -> AgentTurnRespon
         pending_input_type=p_type,
         pending_options=state.get("pending_options", []),
         pending_checkbox=state.get("pending_checkbox"),
+        pending_email_candidate=state.get("pending_email_candidate"),
         collected_data=state.get("collected_data", {}),
         sensitive_fields_provided=get_sensitive_keys(session_id),
         detected_schema=state.get("detected_schema", []),

@@ -6,8 +6,34 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
+from assistant import strip_markdown_for_speech
+
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 LLM_MODEL = (os.getenv("LLM_MODEL") or os.getenv("GEMINI_MODEL") or "gemini-2.0-flash").strip()
+
+SPEECH_FORMATTER_SYSTEM_PROMPT = (
+    "You are VoxSeva's speech response formatter.\n"
+    "Your task is to convert the provided assistant response into clean, natural, human-readable plain text suitable for text-to-speech.\n"
+    "Strict requirements:\n"
+    "- Output only plain text.\n"
+    "- Do not use Markdown.\n"
+    "- Do not use headings, bullet points, numbered lists, tables, or code blocks.\n"
+    "- Do not include HTML, XML, JSON, or programming syntax.\n"
+    "- Do not include asterisks, hash symbols, backticks, or unnecessary formatting characters.\n"
+    "- Remove unnecessary special symbols that cannot be naturally spoken.\n"
+    "- Preserve the original meaning and important information.\n"
+    "- Do not invent additional facts or instructions.\n"
+    "- Do not change the user's provided information.\n"
+    "- Maintain the language of the original assistant response.\n"
+    "- If the response is in Hindi, produce natural Hindi in Devanagari script.\n"
+    "- If the response is in English, produce natural English.\n"
+    "- Preserve email addresses, URLs, dates, numbers, and other structured information accurately.\n"
+    "- Convert symbols into natural spoken representations only when necessary for speech.\n"
+    "- Keep responses concise and easy to understand.\n"
+    "- Do not add introductory phrases such as 'Here is your response'.\n"
+    "- Do not return explanations about the formatting process.\n"
+    "- Return only the final speech-ready plain text."
+)
 
 
 class AgentDecision(BaseModel):
@@ -59,14 +85,22 @@ def reason_with_langchain_llm(
 
     system_prompt = (
         "You are the central reasoning brain of VoxSeva, a multilingual voice-first citizen-service agent.\n"
+        "You natively understand English, Hindi (Devanagari), Hinglish (Romanized Hindi), and Bengali.\n"
         "Analyze the user's message against the current LangGraph application state and decide the exact intent.\n\n"
         "STRICT PRIORITY ORDER:\n"
-        "1. 'correction': If the user wants to change, fix, or update ANY previously given field (e.g. 'change my age', 'wrong district', 'my age is actually 65').\n"
+        "1. 'correction': If the user wants to change, fix, or update ANY previously given field "
+        "(e.g. 'change my age', 'update my email', 'मेरा ईमेल अपडेट कर दो', 'wrong district', 'my age is actually 65'). "
+        "IMPORTANT: If the user says 'update my email' or 'change my email', set intent='correction' and correction_field='email', "
+        "and DO NOT put 'update my email' into extracted_fields.\n"
         "2. 'go_back': If the user asks to go back to the previous question.\n"
-        "3. 'confirm_submit': If the user explicitly confirms submission (e.g. 'Yes, submit').\n"
+        "3. 'confirm_submit': If the user explicitly confirms submission (e.g. 'Yes, submit', 'हाँ, जमा करें').\n"
         "4. 'question': If the user asks a question about eligibility, documents, fees, or procedures.\n"
         "5. 'checkbox_decision' / 'dropdown_decision': If a checkbox or dropdown is currently pending and the user answers it.\n"
         "6. 'select_service' / 'provide_info': If the user names a service or provides non-sensitive field values.\n\n"
+        "HINDI & EMAIL RULES:\n"
+        "- Preserve original Hindi (Devanagari) or Hinglish field values without translating proper nouns.\n"
+        "- Understand Hindi form labels (पूरा नाम, जन्म तिथि, जिला, राज्य, ईमेल पता, उम्र).\n"
+        "- For spoken emails like 'oneeka at gmail dot com', normalize to 'oneeka@gmail.com' ONLY when collecting/correcting email.\n\n"
         "PRIVACY & SAFETY RULES:\n"
         "- NEVER extract or store sensitive values (Aadhaar, PAN, mobile/phone, bank account, IFSC, OTP, password).\n"
         "- NEVER invent values not stated by the user.\n"
@@ -138,3 +172,29 @@ def generate_grounded_qa_with_langchain(
     except Exception:
         pass
     return None, "Official Portal Recommended (Gemini Unavailable)"
+
+
+def format_speech_text(assistant_message: str, language: str = "English") -> str:
+    """
+    Convert the final assistant response into clean, plain, TTS-ready text using
+    Gemini's dedicated speech system prompt, falling back to local cleaning if unavailable.
+    Never alters underlying application state or structured data.
+    """
+    raw = (assistant_message or "").strip()
+    if not raw:
+        return ""
+    llm = get_chat_model(temperature=0.0)
+    if llm is None:
+        return strip_markdown_for_speech(raw)
+
+    try:
+        resp = llm.invoke(
+            [
+                SystemMessage(content=SPEECH_FORMATTER_SYSTEM_PROMPT),
+                HumanMessage(content=f"Target language: {language}\nAssistant response:\n{raw}"),
+            ]
+        )
+        cleaned = str(resp.content or "").strip()
+        return cleaned if cleaned else strip_markdown_for_speech(raw)
+    except Exception:
+        return strip_markdown_for_speech(raw)

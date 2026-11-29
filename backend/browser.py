@@ -68,43 +68,43 @@ def load_sites() -> dict[str, Any]:
 
 def classify_field_purpose(field_key: str, label: str, input_type: str) -> tuple[str, bool]:
     combined = f"{field_key} {label}".lower()
-    if "aadhaar" in combined or "aadhar" in combined:
+    if any(k in combined for k in ("aadhaar", "aadhar", "आधार", "আধার")):
         return "aadhaar", True
-    if re.search(r"\bpan\b", combined):
+    if re.search(r"\bpan\b", combined) or "पैन" in combined:
         return "pan", True
     if "ifsc" in combined:
         return "ifsc", True
-    if "bank" in combined or "account" in combined:
+    if any(k in combined for k in ("bank", "account", "बैंक", "खाता")):
         return "bank_account", True
-    if "otp" in combined:
+    if "otp" in combined or "ओटीपी" in combined:
         return "otp", True
-    if input_type == "password" or "password" in combined:
+    if input_type == "password" or "password" in combined or "पासवर्ड" in combined:
         return "password", True
-    if "mobile" in combined or "phone" in combined or input_type == "tel" or "usernumber" in combined:
+    if any(k in combined for k in ("mobile", "phone", "usernumber", "मोबाइल", "फोन", "মোবাইল")) or input_type == "tel":
         return "mobile", True
-    if "email" in combined or input_type == "email":
+    if any(k in combined for k in ("email", "e-mail", "ईमेल", "ইমেইল")) or input_type == "email":
         return "email", False
-    if "first" in combined and "name" in combined:
+    if ("first" in combined and "name" in combined) or "पहला नाम" in combined or "प्रथम नाम" in combined:
         return "first_name", False
-    if "last" in combined and "name" in combined:
+    if ("last" in combined and "name" in combined) or "अंतिम नाम" in combined or "उपनाम" in combined:
         return "last_name", False
-    if "name" in combined:
+    if any(k in combined for k in ("name", "पूरा नाम", "नाम", "নাম")):
         return "full_name", False
-    if "age" in combined:
+    if any(k in combined for k in ("age", "उम्र", "आयु", "বয়স")):
         return "age", False
-    if "state" in combined:
+    if any(k in combined for k in ("state", "राज्य", "রাজ্য")):
         return "state", False
-    if "district" in combined:
+    if any(k in combined for k in ("district", "जिला", "ज़िला", "জেলা")):
         return "district", False
-    if "address" in combined:
+    if any(k in combined for k in ("address", "पता", "ঠিকানা")):
         return "current_address", False
-    if "dob" in combined or "birth" in combined or input_type == "date":
+    if any(k in combined for k in ("dob", "birth", "जन्म तिथि", "জন্ম তারিখ")) or input_type == "date":
         return "date_of_birth", False
-    if "gender" in combined:
+    if any(k in combined for k in ("gender", "लिंग", "লিঙ্গ")):
         return "gender", False
-    if "category" in combined or "subject" in combined:
+    if any(k in combined for k in ("category", "subject", "श्रेणी", "বিভাগ")):
         return "category", False
-    if input_type == "checkbox" or "declaration" in combined or "consent" in combined:
+    if input_type == "checkbox" or any(k in combined for k in ("declaration", "consent", "घोषणा", "सहमति")):
         return "declaration_consent", False
     if input_type == "file":
         return "document_upload", False
@@ -528,6 +528,33 @@ class PlaywrightManager:
                 "results": results,
                 "latest_screenshot": shot,
             }
+
+    async def verify_field_values(self, schema: list[dict[str, Any]]) -> dict[str, str]:
+        """Read back actual non-sensitive values from the live DOM to verify form state."""
+        verified: dict[str, str] = {}
+        async with self._lock:
+            if self._page is None or self._page.is_closed():
+                return verified
+            for f in schema:
+                if f.get("sensitive") or f.get("input_type") == "file":
+                    continue
+                sel = f.get("selector", "")
+                if not sel:
+                    continue
+                f_idx = int(f.get("frame_index", 0))
+                try:
+                    frame = self._page.frames[f_idx] if f_idx < len(self._page.frames) else self._page.main_frame
+                    loc = frame.locator(sel).first
+                    itype = str(f.get("input_type", "text")).lower()
+                    if itype == "checkbox":
+                        verified[f["field_key"]] = "true" if await loc.is_checked(timeout=1000) else "false"
+                    elif itype != "radio":
+                        val = await loc.input_value(timeout=1000)
+                        if val:
+                            verified[f["field_key"]] = val
+                except Exception:
+                    continue
+        return verified
 
     async def capture_screenshot(self) -> str | None:
         async with self._lock:

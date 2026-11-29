@@ -261,6 +261,83 @@ def answer_user_question(
     )
 
 
+def detect_user_language(text: str, current_lang: str = "English") -> str:
+    """Detect user's preferred language from Devanagari, Bengali, or Hinglish cues."""
+    if re.search(r"[\u0900-\u097F]", text):
+        return "हिन्दी"
+    if re.search(r"[\u0980-\u09FF]", text):
+        return "বাংলা"
+    hinglish_cues = ("mujhe", "mera", "meri", "kar do", "chahiye", "hai", "hain", "nahi", "galat", "badalna", "pata", "naam")
+    low = text.lower()
+    if sum(1 for c in hinglish_cues if re.search(rf"\b{re.escape(c)}\b", low)) >= 2:
+        return "हिन्दी"
+    return current_lang
+
+
+def is_valid_email(email: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", email.strip()))
+
+
+def normalize_spoken_email(text: str, allow_bare_words: bool = False) -> str | None:
+    """
+    Convert spoken email phrases (e.g. 'oneeka at gmail dot com', 'at the rate',
+    'underscore', 'hyphen', 'plus') into a normalized email address.
+    Only runs when collecting/correcting email (allow_bare_words=True) or when
+    explicit email markers ('@' or 'at ... dot ...') are present.
+    """
+    raw = text.strip()
+    if not raw:
+        return None
+
+    # Direct email already present
+    direct = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", raw)
+    if direct:
+        return direct.group(0).lower()
+
+    low = raw.lower()
+    has_spoken_marker = bool(
+        re.search(r"\b(?:at\s+the\s+rate(?:\s+of)?|at|एट|ऐट)\b.+\b(?:dot|डॉट)\b", low)
+    )
+    if not (allow_bare_words or has_spoken_marker):
+        return None
+
+    # Strip conversational prefixes without touching the email body
+    cleaned = re.sub(
+        r"^(?:my\s+email(?:\s+address)?\s+is|email(?:\s+address)?\s+is|it\s+is|its|mera\s+email\s+hai|मेरा\s+ईमेल\s+(?:पता\s+)?(?:है)?)\s*",
+        "",
+        low,
+        flags=re.IGNORECASE,
+    ).strip()
+    cleaned = re.sub(r"\s+(?:hai|है)\s*[.।]?$", "", cleaned).strip(" .।,")
+
+    # Convert spoken special characters in email context only
+    cleaned = re.sub(r"\b(?:at\s+the\s+rate(?:\s+of)?|एट\s+द\s+रेट)\b", "@", cleaned)
+    cleaned = re.sub(r"\b(?:at|एट|ऐट)\b", "@", cleaned)
+    cleaned = re.sub(r"\b(?:dot|डॉट)\b", ".", cleaned)
+    cleaned = re.sub(r"\b(?:underscore|अंडरस्कोर)\b", "_", cleaned)
+    cleaned = re.sub(r"\b(?:hyphen|dash|डैश)\b", "-", cleaned)
+    cleaned = re.sub(r"\b(?:plus|प्लस)\b", "+", cleaned)
+    cleaned = re.sub(r"\s*([@._+-])\s*", r"\1", cleaned)
+    cleaned = cleaned.replace(" ", "")
+
+    if is_valid_email(cleaned):
+        return cleaned
+    return None
+
+
+def strip_markdown_for_speech(text: str) -> str:
+    """Local plain-text fallback cleaner when Gemini speech formatting is unavailable."""
+    out = re.sub(r"```[\s\S]*?```", " ", text)
+    out = re.sub(r"`([^`]+)`", r"\1", out)
+    out = re.sub(r"\*\*([^*]+)\*\*", r"\1", out)
+    out = re.sub(r"\*([^*]+)\*", r"\1", out)
+    out = re.sub(r"^#{1,6}\s*", "", out, flags=re.MULTILINE)
+    out = re.sub(r"^\s*[-•*]\s+", "", out, flags=re.MULTILINE)
+    out = re.sub(r"[#*_~]", "", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
 def detect_service_from_text(text: str, sites: dict[str, Any]) -> str | None:
     """Identify target portal from user utterance."""
     lower_text = normalize_digits(text).lower()
@@ -276,21 +353,26 @@ def detect_service_from_text(text: str, sites: dict[str, Any]) -> str | None:
 
 
 def detect_correction_intent(text: str, schema: list[dict[str, Any]]) -> tuple[bool, str | None]:
-    """Detect if the user wants to correct/edit a previously entered field."""
+    """Detect if the user wants to correct/edit a previously entered field (English, Hindi, Hinglish, Bengali)."""
     t = text.lower()
     correction_triggers = (
         "change",
         "correct",
         "edit",
         "update",
+        "modify",
         "mistake",
         "wrong",
         "fix",
         "replace",
         "badalna",
+        "badal",
+        "kar do",
         "galat",
         "बदल",
+        "अपडेट",
         "गलत",
+        "सुधार",
         "সঠিক",
         "ভুল",
         "পরিবর্তন",
@@ -299,19 +381,19 @@ def detect_correction_intent(text: str, schema: list[dict[str, Any]]) -> tuple[b
         return False, None
 
     field_aliases = {
-        "mobile": ("phone", "mobile", "number", "मोबाइल", "মোবাইল"),
+        "mobile": ("phone", "mobile", "number", "मोबाइल", "फोन", "মোবাইল"),
         "aadhaar": ("aadhaar", "aadhar", "आधार", "আধার"),
         "pan": ("pan", "पैन"),
-        "bank_account": ("bank", "account"),
+        "bank_account": ("bank", "account", "बैंक", "खाता"),
         "ifsc": ("ifsc",),
-        "age": ("age", "उम्र", "বয়স"),
+        "age": ("age", "उम्र", "साल", "आयु", "বয়স"),
         "state": ("state", "राज्य", "রাজ্য"),
-        "district": ("district", "जिला", "জেলা"),
+        "district": ("district", "जिला", "ज़िला", "জেলা"),
         "current_address": ("address", "pata", "पता", "ঠিকানা"),
-        "email": ("email", "mail", "ईमेल"),
+        "email": ("email", "e-mail", "mail", "ईमेल", "ইমেইল"),
         "full_name": ("name", "naam", "नाम", "নাম"),
-        "first_name": ("first name", "name"),
-        "last_name": ("last name", "surname"),
+        "first_name": ("first name", "पहला नाम", "प्रथम नाम"),
+        "last_name": ("last name", "surname", "अंतिम नाम", "उपनाम"),
     }
     available_keys = {f["field_key"] for f in schema}
     for key, aliases in field_aliases.items():
@@ -329,34 +411,46 @@ def extract_non_sensitive_entities(
     current_field: str | None = None,
 ) -> dict[str, str]:
     """
-    Extract non-sensitive field values from conversational utterances.
+    Extract non-sensitive field values from English, Hindi (Devanagari), Hinglish, and Bengali.
     Sensitive fields are intentionally excluded so they are entered manually.
     """
     normalized = normalize_digits(text).strip()
     extracted: dict[str, str] = {}
     schema_by_key = {f["field_key"]: f for f in schema}
 
-    # Email
+    # Email (only when collecting/correcting email or explicit spoken email markers exist)
     if "email" in schema_by_key:
-        m = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", normalized)
-        if m:
-            extracted["email"] = m.group(0)
+        email_val = normalize_spoken_email(normalized, allow_bare_words=(current_field == "email"))
+        if email_val:
+            extracted["email"] = email_val
 
-    # Age
+    # Age (English, Hindi, Hinglish, Bengali)
     if "age" in schema_by_key:
-        m = re.search(r"(?:age\s*(?:is|:)?|i am|my age is|उम्र|বয়স)\s*(\d{1,3})\b", normalized, re.IGNORECASE)
+        m = re.search(
+            r"(?:age\s*(?:is|:)?|i am|my age is|meri age|मेरी उम्र|उम्र|आयु|বয়স)\s*(\d{1,3})\b",
+            normalized,
+            re.IGNORECASE,
+        )
         if m:
             extracted["age"] = m.group(1)
 
     # State
     if "state" in schema_by_key:
-        m = re.search(r"(?:state\s*(?:is|:)?|live in|from)\s+([A-Za-z\s]{3,30}?)(?=[,.;।]|$|\s+(?:and|district|age)\b)", normalized, re.IGNORECASE)
+        m = re.search(
+            r"(?:state\s*(?:is|:)?|live in|from|mera state|मेरा राज्य|राज्य)\s+([^\n,.;।]+?)(?=\s+(?:hai|है|and|district|age)\b|[,.;।]|$)",
+            normalized,
+            re.IGNORECASE,
+        )
         if m:
             extracted["state"] = m.group(1).strip()
 
-    # District
+    # District (supports Devanagari like 'मेरा जिला हावड़ा है' & Hinglish 'Mera district Howrah hai')
     if "district" in schema_by_key:
-        m = re.search(r"(?:district\s*(?:is|:)?|जिला|জেলা)\s*([A-Za-z\s]{2,30}?)(?=[,.;।]|$)", normalized, re.IGNORECASE)
+        m = re.search(
+            r"(?:district\s*(?:is|:)?|mera district|मेरा जिला|मेरा ज़िला|जिला|ज़िला|জেলা)\s*([^\n,.;।]+?)(?=\s+(?:hai|है|हूँ)\b|[,.;।]|$)",
+            normalized,
+            re.IGNORECASE,
+        )
         if m:
             extracted["district"] = m.group(1).strip()
 
