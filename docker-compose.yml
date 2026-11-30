@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: voxseva-app
     ports:
-      - "3000:8501"
+      - "${FRONTEND_PORT:-3000}:8501"
     environment:
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.0-flash}

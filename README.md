@@ -17,4 +17,4 @@ docker compose up --build
 
 Then open **http://localhost:3000** in your browser.
 
-> No `.env` file or `GEMINI_API_KEY` is required to start VoxSeva. To enable Gemini LangChain reasoning, set `GEMINI_API_KEY` and optionally `LLM_MODEL` in your environment or `.env` (see `.env.example`).
+> `FRONTEND_PORT` in `.env` controls the host port (default: `3000`), so Codespaces forwards the port configured for this workspace. No `.env` file or `GEMINI_API_KEY` is required to start VoxSeva. To enable Gemini LangChain reasoning, set `GEMINI_API_KEY` and optionally `LLM_MODEL` in your environment or `.env` (see `.env.example`).
