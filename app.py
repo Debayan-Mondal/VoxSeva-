@@ -308,10 +308,7 @@ def inject_custom_css() -> None:
         [data-testid="stAudioInput"] {
             border: 1px solid #bdd8e8 !important; border-radius: 12px !important;
             background: #f1f7fb !important; padding: 10px !important;
-        }
-        [data-testid="stAudioInput"] button {
-            background: var(--vox-blue) !important; color: #fff !important;
-            min-width: 48px; min-height: 48px;
+            width: 100%; box-sizing: border-box;
         }
         [data-testid="stImage"] img { width: 100%; height: auto; object-fit: contain; }
         [data-testid="stProgress"] > div > div { background: var(--vox-teal); }
@@ -486,6 +483,27 @@ def main() -> None:
                     st.caption(disc["guidance"])
 
         with st.container(border=True):
+            st.markdown(f'<div class="vox-section-title">🖥️ {lang_cfg["yellow_box_title"]}</div>', unsafe_allow_html=True)
+            if st.session_state.used_fallback:
+                browser_status, browser_class = "Offline mock portal", "vox-badge-starting"
+            elif browser_ready and st.session_state.last_screenshot:
+                browser_status, browser_class = "Browser active", "vox-badge-ready"
+            elif browser_ready:
+                browser_status, browser_class = "Browser ready", "vox-badge-ready"
+            else:
+                browser_status, browser_class = "Waiting for a browser session", "vox-badge-starting"
+            st.markdown(
+                f'<span class="{browser_class}">● {browser_status}</span>',
+                unsafe_allow_html=True,
+            )
+            if st.session_state.last_screenshot:
+                st.image(base64.b64decode(st.session_state.last_screenshot), use_container_width=True)
+                if st.session_state.used_fallback:
+                    st.caption("The live form is being handled by the offline demo fallback.")
+            else:
+                st.caption(lang_cfg["yellow_box_empty"])
+
+        with st.container(border=True):
             st.markdown('<div class="vox-section-title">🎙️ Voice Assistant</div>', unsafe_allow_html=True)
             st.markdown(
                 f'<div class="vox-voice-callout"><span class="vox-status-dot">●</span> '
@@ -552,27 +570,6 @@ def main() -> None:
             if control5.button("Help", use_container_width=True):
                 send_turn_to_backend("help", sites)
                 st.rerun()
-
-        with st.container(border=True):
-            st.markdown(f'<div class="vox-section-title">🖥️ {lang_cfg["yellow_box_title"]}</div>', unsafe_allow_html=True)
-            if st.session_state.used_fallback:
-                browser_status, browser_class = "Offline mock portal", "vox-badge-starting"
-            elif browser_ready and st.session_state.last_screenshot:
-                browser_status, browser_class = "Browser active", "vox-badge-ready"
-            elif browser_ready:
-                browser_status, browser_class = "Browser ready", "vox-badge-ready"
-            else:
-                browser_status, browser_class = "Waiting for a browser session", "vox-badge-starting"
-            st.markdown(
-                f'<span class="{browser_class}">● {browser_status}</span>',
-                unsafe_allow_html=True,
-            )
-            if st.session_state.last_screenshot:
-                st.image(base64.b64decode(st.session_state.last_screenshot), use_container_width=True)
-                if st.session_state.used_fallback:
-                    st.caption("The live form is being handled by the offline demo fallback.")
-            else:
-                st.caption(lang_cfg["yellow_box_empty"])
 
         # Dynamic Backend-Driven Controls
         pending_type = agent_state.get("pending_input_type", "text")
