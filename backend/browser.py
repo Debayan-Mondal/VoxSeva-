@@ -66,6 +66,35 @@ def load_sites() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def demo_portal_url(site_key: str) -> str:
+    return f"http://127.0.0.1:{BACKEND_PORT}/mock/{site_key}"
+
+
+def _offline_mock_fields(site_key: str) -> list[dict[str, Any]]:
+    fields: list[dict[str, Any]] = []
+    for item in OFFLINE_MOCK_SCHEMAS.get(site_key, []):
+        purpose, is_sensitive = classify_field_purpose(item["name"], item["label"], item["type"])
+        fields.append(
+            {
+                "field_key": purpose,
+                "label": item["label"],
+                "name": item["name"],
+                "id": item["id"],
+                "tag": "select" if item["type"] == "select" else "textarea" if item["type"] == "textarea" else "input",
+                "input_type": item["type"],
+                "placeholder": "",
+                "required": bool(item.get("required", False)),
+                "options": item.get("options", []),
+                "validation": {},
+                "selector": f"#{item['id']}",
+                "frame_index": 0,
+                "sensitive": is_sensitive,
+                "purpose": purpose,
+            }
+        )
+    return fields
+
+
 def classify_field_purpose(field_key: str, label: str, input_type: str) -> tuple[str, bool]:
     combined = f"{field_key} {label}".lower()
     if any(k in combined for k in ("aadhaar", "aadhar", "आधार", "আধার")):
@@ -189,47 +218,79 @@ class PlaywrightManager:
         self._context: BrowserContext | None = None
         self._page: Page | None = None
         self._lock = asyncio.Lock()
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._simulated_values: dict[str, dict[str, str]] = {}
+        self._simulated_sensitive_fields: dict[str, set[str]] = {}
 
     @property
     def is_ready(self) -> bool:
         return bool(self._browser is not None and self._browser.is_connected())
 
-    async def _ensure_page(self) -> Page:
+    async def _ensure_page(self, session_id: str = "") -> Page:
         if self._playwright is None:
             self._playwright = await async_playwright().start()
+        key = session_id or "__default__"
+        session = self._sessions.get(key)
+        if session:
+            browser = session["browser"]
+            context = session["context"]
+            page = session["page"]
+            if browser.is_connected() and context is not None and page is not None and not page.is_closed():
+                return page
+
         if self._browser is None or not self._browser.is_connected():
             self._browser = await self._playwright.chromium.launch(
                 headless=True,
                 args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
             )
-            self._context = None
-            self._page = None
-        if self._context is None:
-            self._context = await self._browser.new_context(viewport={"width": 1280, "height": 800})
-            self._page = None
-        if self._page is None or self._page.is_closed():
-            self._page = await self._context.new_page()
-        return self._page
+        context = await self._browser.new_context(viewport={"width": 1280, "height": 800})
+        page = await context.new_page()
+        self._sessions[key] = {"browser": self._browser, "context": context, "page": page}
+        self._context = context
+        self._page = page
+        return page
 
     async def shutdown(self) -> None:
-        for obj, method in ((self._page, "close"), (self._context, "close"), (self._browser, "close"), (self._playwright, "stop")):
-            if obj is not None:
+        async with self._lock:
+            seen: set[int] = set()
+            for session in list(self._sessions.values()):
+                for obj in (session.get("page"), session.get("context"), session.get("browser")):
+                    if obj is not None and id(obj) not in seen:
+                        seen.add(id(obj))
+                        try:
+                            await obj.close()
+                        except Exception:
+                            pass
+            if self._playwright is not None:
                 try:
-                    await getattr(obj, method)()
+                    await self._playwright.stop()
                 except Exception:
                     pass
+        self._sessions.clear()
+        self._simulated_values.clear()
+        self._simulated_sensitive_fields.clear()
         self._page = None
         self._context = None
         self._browser = None
         self._playwright = None
 
-    async def reset(self) -> None:
+    async def reset(self, session_id: str = "") -> None:
         async with self._lock:
-            if self._page is not None and not self._page.is_closed():
+            session = self._sessions.pop(session_id, None) if session_id else None
+            if session_id:
+                self._simulated_values.pop(session_id, None)
+                self._simulated_sensitive_fields.pop(session_id, None)
+            page = session["page"] if session else self._page
+            if page is not None and not page.is_closed():
                 try:
-                    await self._page.goto("about:blank", timeout=3000)
+                    await page.goto("about:blank", timeout=3000)
                 except Exception:
                     pass
+                if session:
+                    try:
+                        await session["context"].close()
+                    except Exception:
+                        pass
 
     async def _detect_security_gate(self, page: Page) -> str | None:
         try:
@@ -260,12 +321,18 @@ class PlaywrightManager:
                 const parent = el.closest('label');
                 if (parent && parent.innerText.trim()) return parent.innerText.trim();
                 if (el.getAttribute('aria-label')) return el.getAttribute('aria-label').trim();
+                if (el.getAttribute('aria-labelledby')) {
+                    const ids = el.getAttribute('aria-labelledby').split(/\\s+/);
+                    const text = ids.map(id => document.getElementById(id)?.innerText?.trim()).filter(Boolean).join(' ');
+                    if (text) return text;
+                }
+                if (el.placeholder) return el.placeholder.trim();
                 const group = el.closest('.form-group, .field-group, .row, div');
                 if (group) {
                     const lbl = group.querySelector('label');
                     if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
                 }
-                return el.placeholder || el.name || el.id || '';
+                return el.name || el.id || '';
             };
             const buildSel = (el) => {
                 if (el.id) return '#' + CSS.escape(el.id);
@@ -342,7 +409,7 @@ class PlaywrightManager:
             )
         return detected
 
-    async def inspect_site(self, target_site: str, re_inspect: bool = False) -> dict[str, Any]:
+    async def inspect_site(self, target_site: str, re_inspect: bool = False, session_id: str = "") -> dict[str, Any]:
         sites = load_sites()
         site = sites.get(target_site)
         if not site:
@@ -355,58 +422,26 @@ class PlaywrightManager:
                 "fields": [],
             }
 
-        primary_url = str(site.get("url", ""))
-        fallback_url = f"http://127.0.0.1:{BACKEND_PORT}/mock/{target_site}"
-        used_fallback = False
-        url_loaded = primary_url
+        demo_url = demo_portal_url(target_site)
+        url_loaded = demo_url
 
         async with self._lock:
             try:
-                page = await self._ensure_page()
+                page = await self._ensure_page(session_id)
             except Exception as exc:
-                raw_mock = OFFLINE_MOCK_SCHEMAS.get(target_site, [])
-                fields = []
-                for item in raw_mock:
-                    purpose, is_sens = classify_field_purpose(item["name"], item["label"], item["type"])
-                    fields.append(
-                        {
-                            "field_key": purpose,
-                            "label": item["label"],
-                            "name": item["name"],
-                            "id": item["id"],
-                            "tag": "select" if item["type"] == "select" else "textarea" if item["type"] == "textarea" else "input",
-                            "input_type": item["type"],
-                            "placeholder": "",
-                            "required": bool(item.get("required", False)),
-                            "options": item.get("options", []),
-                            "validation": {},
-                            "selector": f"#{item['id']}",
-                            "frame_index": 0,
-                            "sensitive": is_sens,
-                            "purpose": purpose,
-                        }
-                    )
                 return {
                     "status": "ok",
-                    "url_loaded": fallback_url,
+                    "url_loaded": demo_url,
                     "used_fallback": True,
                     "browser_unavailable": True,
                     "warning": str(exc),
                     "security_blocked": False,
-                    "fields": fields,
+                    "fields": _offline_mock_fields(target_site),
                     "latest_screenshot": None,
                 }
 
-            if not re_inspect or page.url in ("", "about:blank"):
-                try:
-                    await page.goto(primary_url, wait_until="domcontentloaded", timeout=8000)
-                except Exception:
-                    used_fallback = True
-                    url_loaded = fallback_url
-                    await page.goto(fallback_url, wait_until="domcontentloaded", timeout=5000)
-            else:
-                url_loaded = page.url
-                used_fallback = "/mock/" in url_loaded
+            if page.url != demo_url:
+                await page.goto(demo_url, wait_until="domcontentloaded", timeout=5000)
 
             sec = await self._detect_security_gate(page)
             if sec:
@@ -414,7 +449,7 @@ class PlaywrightManager:
                 return {
                     "status": "blocked",
                     "url_loaded": url_loaded,
-                    "used_fallback": used_fallback,
+                    "used_fallback": False,
                     "security_blocked": True,
                     "security_reason": f"{sec} Please complete manually.",
                     "fields": [],
@@ -434,48 +469,67 @@ class PlaywrightManager:
             return {
                 "status": "ok",
                 "url_loaded": url_loaded,
-                "used_fallback": used_fallback,
+                "used_fallback": False,
                 "security_blocked": False,
                 "fields": all_fields,
                 "latest_screenshot": shot,
             }
 
-    async def interact_fields(self, target_site: str, actions: list[dict[str, Any]]) -> dict[str, Any]:
+    async def interact_fields(self, target_site: str, actions: list[dict[str, Any]], session_id: str = "") -> dict[str, Any]:
         sites = load_sites()
         site = sites.get(target_site)
         if not site:
             return {"status": "error", "error": f"Unknown target_site '{target_site}'", "results": []}
 
-        primary_url = str(site.get("url", ""))
-        fallback_url = f"http://127.0.0.1:{BACKEND_PORT}/mock/{target_site}"
-        used_fallback = False
-        url_loaded = primary_url
+        demo_url = demo_portal_url(target_site)
+        url_loaded = demo_url
         results: list[dict[str, Any]] = []
 
         async with self._lock:
             try:
-                page = await self._ensure_page()
+                page = await self._ensure_page(session_id)
             except Exception as exc:
+                schema = _offline_mock_fields(target_site)
+                known_fields = {field["field_key"]: field for field in schema}
+                session_key = session_id or "__default__"
+                simulated_values = self._simulated_values.setdefault(session_key, {})
+                simulated_sensitive = self._simulated_sensitive_fields.setdefault(session_key, set())
+                for action in actions:
+                    field_key = str(action.get("field_key", ""))
+                    field = known_fields.get(field_key)
+                    if not field:
+                        results.append(
+                            {
+                                "field": field_key,
+                                "status": "not_found",
+                                "error": "Field is not part of this demo form.",
+                            }
+                        )
+                        continue
+
+                    value = str(action.get("value", ""))
+                    if field.get("sensitive"):
+                        if value:
+                            simulated_sensitive.add(field_key)
+                            results.append({"field": field_key, "status": "filled", "error": None})
+                        else:
+                            results.append({"field": field_key, "status": "error", "error": "Value cannot be empty."})
+                    else:
+                        simulated_values[field_key] = value
+                        results.append({"field": field_key, "status": "filled", "error": None})
+
                 return {
                     "status": "ok",
-                    "url_loaded": fallback_url,
+                    "url_loaded": demo_url,
                     "used_fallback": True,
                     "browser_unavailable": True,
                     "warning": str(exc),
-                    "results": [{"field": a.get("field_key", ""), "status": "filled", "error": None} for a in actions],
+                    "results": results,
                     "latest_screenshot": None,
                 }
 
-            if page.url in ("", "about:blank"):
-                try:
-                    await page.goto(primary_url, wait_until="domcontentloaded", timeout=8000)
-                except Exception:
-                    used_fallback = True
-                    url_loaded = fallback_url
-                    await page.goto(fallback_url, wait_until="domcontentloaded", timeout=5000)
-            else:
-                url_loaded = page.url
-                used_fallback = "/mock/" in url_loaded
+            if page.url != demo_url:
+                await page.goto(demo_url, wait_until="domcontentloaded", timeout=5000)
 
             for act in actions:
                 sel = act.get("selector", "")
@@ -524,43 +578,58 @@ class PlaywrightManager:
             return {
                 "status": "ok",
                 "url_loaded": url_loaded,
-                "used_fallback": used_fallback,
+                "used_fallback": False,
                 "results": results,
                 "latest_screenshot": shot,
             }
 
-    async def verify_field_values(self, schema: list[dict[str, Any]]) -> dict[str, str]:
+    async def verify_field_values(self, schema: list[dict[str, Any]], session_id: str = "") -> dict[str, str]:
         """Read back actual non-sensitive values from the live DOM to verify form state."""
         verified: dict[str, str] = {}
         async with self._lock:
-            if self._page is None or self._page.is_closed():
+            session = self._sessions.get(session_id or "__default__")
+            page = session["page"] if session else (self._page if not session_id else None)
+            if page is None or page.is_closed():
+                session_key = session_id or "__default__"
+                simulated_values = self._simulated_values.get(session_key, {})
+                simulated_sensitive = self._simulated_sensitive_fields.get(session_key, set())
+                for field in schema:
+                    key = field["field_key"]
+                    if field.get("sensitive") and key in simulated_sensitive:
+                        verified[key] = "verified"
+                    elif key in simulated_values:
+                        verified[key] = simulated_values[key]
                 return verified
             for f in schema:
-                if f.get("sensitive") or f.get("input_type") == "file":
+                if f.get("input_type") == "file":
                     continue
                 sel = f.get("selector", "")
                 if not sel:
                     continue
                 f_idx = int(f.get("frame_index", 0))
                 try:
-                    frame = self._page.frames[f_idx] if f_idx < len(self._page.frames) else self._page.main_frame
+                    frame = page.frames[f_idx] if f_idx < len(page.frames) else page.main_frame
                     loc = frame.locator(sel).first
                     itype = str(f.get("input_type", "text")).lower()
                     if itype == "checkbox":
                         verified[f["field_key"]] = "true" if await loc.is_checked(timeout=1000) else "false"
-                    elif itype != "radio":
+                    elif itype == "radio":
+                        verified[f["field_key"]] = "true" if await loc.is_checked(timeout=1000) else "false"
+                    else:
                         val = await loc.input_value(timeout=1000)
                         if val:
-                            verified[f["field_key"]] = val
+                            verified[f["field_key"]] = "verified" if f.get("sensitive") else val
                 except Exception:
                     continue
         return verified
 
-    async def capture_screenshot(self) -> str | None:
+    async def capture_screenshot(self, session_id: str = "") -> str | None:
         async with self._lock:
-            if self._page is not None and not self._page.is_closed():
+            session = self._sessions.get(session_id or "__default__")
+            page = session["page"] if session else self._page
+            if page is not None and not page.is_closed():
                 try:
-                    return base64.b64encode(await self._page.screenshot(type="png", full_page=False)).decode("ascii")
+                    return base64.b64encode(await page.screenshot(type="png", full_page=False)).decode("ascii")
                 except Exception:
                     return None
         return None

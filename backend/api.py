@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import requests
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -14,8 +14,14 @@ load_dotenv()
 
 from assistant import validate_sensitive_value
 from backend.browser import load_sites, playwright_manager, render_mock_form_html
-from backend.graph import determine_next_action, prepare_review, voxseva_graph
-from backend.llm import format_speech_text
+from backend.graph import (
+    determine_next_action,
+    prepare_review,
+    rescan_form_state,
+    update_application_status,
+    voxseva_graph,
+)
+from backend.llm import GeminiResponseUnavailable, format_speech_text
 from backend.state import (
     AgentSubmitRequest,
     AgentTurnRequest,
@@ -27,7 +33,7 @@ from backend.state import (
     get_sensitive_keys,
     set_sensitive_value,
 )
-from backend.tools import prepare_application_review, submit_application
+from backend.tools import check_form_completion, prepare_application_review, submit_application
 
 
 class RetrieveInfoRequest(BaseModel):
@@ -47,6 +53,11 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="VoxSeva LangGraph Agentic Backend", version="3.0.0", lifespan=lifespan)
+
+
+@app.exception_handler(GeminiResponseUnavailable)
+async def gemini_response_unavailable(_request: Request, exc: GeminiResponseUnavailable) -> JSONResponse:
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
 def _to_turn_response(session_id: str, state: dict[str, Any]) -> AgentTurnResponse:
@@ -103,6 +114,15 @@ async def _advance_after_direct_input(session_id: str, extra_ack: str = "") -> A
     snap = await voxseva_graph.aget_state(config)
     state = dict(snap.values) if snap and snap.values else {"session_id": session_id}
 
+    rescan_updates = await rescan_form_state(state)
+    state.update(rescan_updates)
+    if rescan_updates.get("next_node") != "determine_next_action":
+        if extra_ack and not state.get("security_blocked"):
+            state["assistant_message"] = f"{extra_ack}{state.get('assistant_message', '')}"
+        state.update(await update_application_status(state))
+        await voxseva_graph.aupdate_state(config, state)
+        return _to_turn_response(session_id, state)
+
     next_updates = await determine_next_action(state)
     state.update(next_updates)
     if state.get("next_node") == "prepare_review":
@@ -111,6 +131,7 @@ async def _advance_after_direct_input(session_id: str, extra_ack: str = "") -> A
     elif extra_ack:
         state["assistant_message"] = f"{extra_ack}{state.get('assistant_message', '')}"
 
+    state.update(await update_application_status(state))
     await voxseva_graph.aupdate_state(config, state)
     return _to_turn_response(session_id, state)
 
@@ -143,6 +164,19 @@ async def get_mock_portal(site_key: str) -> HTMLResponse:
 @app.post("/agent/turn", response_model=AgentTurnResponse)
 async def agent_turn(req: AgentTurnRequest) -> AgentTurnResponse:
     config = {"configurable": {"thread_id": req.session_id}}
+    snap = await voxseva_graph.aget_state(config)
+    state = dict(snap.values) if snap and snap.values else {}
+    if (
+        state.get("pending_input_type") == "sensitive"
+        and state.get("pending_field_key") in ("mobile", "phone")
+        and validate_sensitive_value(state["pending_field_key"], req.message)[0]
+    ):
+        return await _store_sensitive_and_advance(
+            req.session_id,
+            state["pending_field_key"],
+            req.message,
+        )
+
     result_state = await voxseva_graph.ainvoke(
         {
             "session_id": req.session_id,
@@ -156,6 +190,46 @@ async def agent_turn(req: AgentTurnRequest) -> AgentTurnResponse:
     return _to_turn_response(req.session_id, result_state)
 
 
+async def _store_sensitive_and_advance(session_id: str, field_key: str, value: str) -> AgentTurnResponse:
+    set_sensitive_value(session_id, field_key, value.strip())
+    config = {"configurable": {"thread_id": session_id}}
+    snap = await voxseva_graph.aget_state(config)
+    state = dict(snap.values) if snap and snap.values else {"session_id": session_id}
+
+    svc = state.get("selected_service")
+    schema = state.get("detected_schema", [])
+    fmeta = next((f for f in schema if f["field_key"] == field_key), None)
+    if svc and fmeta:
+        fill_res = await playwright_manager.interact_fields(
+            svc,
+            [
+                {
+                    "field_key": field_key,
+                    "selector": fmeta.get("selector", ""),
+                    "input_type": fmeta.get("input_type", "text"),
+                    "value": value.strip(),
+                    "frame_index": int(fmeta.get("frame_index", 0)),
+                }
+            ],
+            session_id=session_id,
+        )
+        await voxseva_graph.aupdate_state(
+            config,
+            {
+                "sensitive_fields_provided": get_sensitive_keys(session_id),
+                "latest_screenshot": fill_res.get("latest_screenshot") or state.get("latest_screenshot"),
+                "verified_field_values": await playwright_manager.verify_field_values(
+                    schema, session_id=session_id
+                ),
+            },
+        )
+
+    return await _advance_after_direct_input(
+        session_id,
+        extra_ack="Thank you. I have received the information securely. ",
+    )
+
+
 @app.post("/agent/sensitive")
 async def agent_sensitive(req: SensitiveSubmitRequest) -> JSONResponse:
     """Securely store sensitive field in isolated vault (never in LangGraph checkpoint/LLM) and fill form."""
@@ -163,38 +237,10 @@ async def agent_sensitive(req: SensitiveSubmitRequest) -> JSONResponse:
     if not ok:
         return JSONResponse(status_code=400, content={"status": "error", "error": err})
 
-    set_sensitive_value(req.session_id, req.field_key, req.value.strip())
-    config = {"configurable": {"thread_id": req.session_id}}
-    snap = await voxseva_graph.aget_state(config)
-    state = dict(snap.values) if snap and snap.values else {"session_id": req.session_id}
-
-    svc = state.get("selected_service")
-    schema = state.get("detected_schema", [])
-    fmeta = next((f for f in schema if f["field_key"] == req.field_key), None)
-    if svc and fmeta:
-        fill_res = await playwright_manager.interact_fields(
-            svc,
-            [
-                {
-                    "field_key": req.field_key,
-                    "selector": fmeta.get("selector", ""),
-                    "input_type": fmeta.get("input_type", "text"),
-                    "value": req.value.strip(),
-                    "frame_index": int(fmeta.get("frame_index", 0)),
-                }
-            ],
-        )
-        await voxseva_graph.aupdate_state(
-            config,
-            {
-                "sensitive_fields_provided": get_sensitive_keys(req.session_id),
-                "latest_screenshot": fill_res.get("latest_screenshot") or state.get("latest_screenshot"),
-            },
-        )
-
-    turn_resp = await _advance_after_direct_input(
+    turn_resp = await _store_sensitive_and_advance(
         req.session_id,
-        extra_ack="Thank you. I have received the information securely. ",
+        req.field_key,
+        req.value,
     )
     return JSONResponse(status_code=200, content=turn_resp.model_dump())
 
@@ -224,10 +270,19 @@ async def agent_checkbox(req: CheckboxDecisionRequest) -> AgentTurnResponse:
                     "frame_index": int(fmeta.get("frame_index", 0)),
                 }
             ],
+            session_id=req.session_id,
         )
         shot = fill_res.get("latest_screenshot") or shot
 
-    await voxseva_graph.aupdate_state(config, {"checkbox_decisions": decisions, "latest_screenshot": shot})
+    verified = await playwright_manager.verify_field_values(schema, session_id=req.session_id)
+    await voxseva_graph.aupdate_state(
+        config,
+        {
+            "checkbox_decisions": decisions,
+            "latest_screenshot": shot,
+            "verified_field_values": verified,
+        },
+    )
     return await _advance_after_direct_input(req.session_id)
 
 
@@ -256,10 +311,19 @@ async def agent_dropdown(req: DropdownSelectRequest) -> AgentTurnResponse:
                     "frame_index": int(fmeta.get("frame_index", 0)),
                 }
             ],
+            session_id=req.session_id,
         )
         shot = fill_res.get("latest_screenshot") or shot
 
-    await voxseva_graph.aupdate_state(config, {"collected_data": collected, "latest_screenshot": shot})
+    verified = await playwright_manager.verify_field_values(schema, session_id=req.session_id)
+    await voxseva_graph.aupdate_state(
+        config,
+        {
+            "collected_data": collected,
+            "latest_screenshot": shot,
+            "verified_field_values": verified,
+        },
+    )
     return await _advance_after_direct_input(req.session_id)
 
 
@@ -306,8 +370,9 @@ async def agent_edit_field(req: EditFieldRequest) -> AgentTurnResponse:
             "assistant_message": f"Sure, what should I update {req.field_key.replace('_', ' ')} to?",
         }
 
-    await voxseva_graph.aupdate_state(config, updates)
     state.update(updates)
+    state.update(await update_application_status(state))
+    await voxseva_graph.aupdate_state(config, state)
     return _to_turn_response(req.session_id, state)
 
 
@@ -317,6 +382,31 @@ async def agent_submit(req: AgentSubmitRequest) -> AgentTurnResponse:
     snap = await voxseva_graph.aget_state(config)
     state = dict(snap.values) if snap and snap.values else {"session_id": req.session_id}
 
+    completion = check_form_completion.invoke(
+        {
+            "session_id": req.session_id,
+            "detected_schema": state.get("detected_schema", []),
+            "collected_data": state.get("collected_data", {}),
+            "checkbox_decisions": state.get("checkbox_decisions", {}),
+            "verified_field_values": await playwright_manager.verify_field_values(
+                state.get("detected_schema", []), session_id=req.session_id
+            ),
+        }
+    )
+    if not completion.get("complete"):
+        updates = {
+            "application_state": "Collecting Information",
+            "submission_status": "Blocked",
+            "pending_input_type": "text",
+            "missing_fields": completion.get("missing_fields", []),
+            "error_info": "All required fields must be filled and verified before submission.",
+            "assistant_message": "Submission is blocked until every required field is filled and verified on the actual website.",
+        }
+        state.update(updates)
+        state.update(await update_application_status(state))
+        await voxseva_graph.aupdate_state(config, state)
+        return _to_turn_response(req.session_id, state)
+
     already_submitted = state.get("application_state") == "Submitted"
     result = await submit_application.ainvoke(
         {
@@ -325,6 +415,7 @@ async def agent_submit(req: AgentSubmitRequest) -> AgentTurnResponse:
             "physical_confirm": req.physical_confirm,
             "already_submitted": already_submitted,
             "used_fallback": bool(state.get("used_fallback", False)),
+            "session_id": req.session_id,
         }
     )
 
@@ -355,8 +446,9 @@ async def agent_submit(req: AgentSubmitRequest) -> AgentTurnResponse:
             "assistant_message": f"Submission failed: {result.get('error', 'Unknown error')}",
         }
 
-    await voxseva_graph.aupdate_state(config, updates)
     state.update(updates)
+    state.update(await update_application_status(state))
+    await voxseva_graph.aupdate_state(config, state)
     return _to_turn_response(req.session_id, state)
 
 
@@ -391,5 +483,5 @@ async def retrieve_info(request: RetrieveInfoRequest) -> JSONResponse:
 async def reset_browser(session_id: str | None = None) -> dict[str, str]:
     if session_id:
         clear_sensitive_vault(session_id)
-    await playwright_manager.reset()
+    await playwright_manager.reset(session_id or "")
     return {"status": "reset"}

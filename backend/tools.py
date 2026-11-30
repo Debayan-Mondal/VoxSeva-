@@ -267,8 +267,9 @@ def check_form_completion(
     detected_schema: list[dict[str, Any]],
     collected_data: dict[str, str],
     checkbox_decisions: dict[str, bool],
+    verified_field_values: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Check whether all mandatory fields and required checkboxes/dropdowns are completed."""
+    """Require actual verified DOM state for every required field."""
     report = validate_application_data.invoke(
         {
             "session_id": session_id,
@@ -277,10 +278,37 @@ def check_form_completion(
             "checkbox_decisions": checkbox_decisions,
         }
     )
+    verified = verified_field_values or {}
+    missing = list(report["missing_fields"])
+    invalid = dict(report["invalid_fields"])
+    verified_keys = set(verified)
+    for f in detected_schema:
+        if not f.get("required"):
+            continue
+        fk = f["field_key"]
+        itype = str(f.get("input_type", "text")).lower()
+        if itype == "file":
+            missing.append(fk) if fk not in missing else None
+            continue
+        if itype == "checkbox":
+            if not checkbox_decisions.get(fk, False) or verified.get(fk) not in ("true", "checked", "1"):
+                missing.append(fk) if fk not in missing else None
+            continue
+        expected = get_sensitive_value(session_id, fk) if f.get("sensitive") else collected_data.get(fk, "").strip()
+        actual = verified.get(fk, "").strip()
+        if not expected:
+            missing.append(fk) if fk not in missing else None
+        elif f.get("sensitive"):
+            if actual != "verified":
+                invalid[fk] = "The sensitive website value could not be verified."
+        elif fk not in verified_keys or actual.lower() != expected.lower():
+            invalid[fk] = "The website value could not be verified against the entered value."
+    missing = list(dict.fromkeys(missing))
+    invalid = {k: v for k, v in invalid.items() if k not in missing}
     return {
-        "complete": bool(report["valid"]),
-        "missing_fields": report["missing_fields"],
-        "invalid_fields": report["invalid_fields"],
+        "complete": not missing and not invalid,
+        "missing_fields": missing,
+        "invalid_fields": invalid,
     }
 
 
@@ -326,6 +354,7 @@ async def submit_application(
     physical_confirm: bool,
     already_submitted: bool = False,
     used_fallback: bool = False,
+    session_id: str = "",
 ) -> dict[str, Any]:
     """
     Submit the application ONLY after validation passes AND both verbal and physical
@@ -348,7 +377,7 @@ async def submit_application(
 
     is_simulated = bool(site.get("simulated_portal", True) or used_fallback)
     ref_number = f"VS-SIM-{datetime.datetime.utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-    shot = await playwright_manager.capture_screenshot()
+    shot = await playwright_manager.capture_screenshot(session_id)
 
     return {
         "status": "submitted",
@@ -446,11 +475,14 @@ def discover_indian_government_service(
             return res
 
     direct_key = matched_entry.get("direct_portal_key") if matched_entry else None
+    if direct_key not in load_sites():
+        direct_key = None
     res = {
         "problem_description": problem_description,
         "service_category": matched_cat or "Citizen Services",
         "responsible_department": (matched_entry or {}).get("department", "Relevant Government / Municipal Department"),
         "government_level": (matched_entry or {}).get("level", "State / Central"),
+        "location_required": bool((matched_entry or {}).get("location_required", False)),
         "state_specific_available": state_specific_available,
         "official_portal_name": portal_name,
         "verified_official_url": verified_url,

@@ -262,14 +262,19 @@ def answer_user_question(
 
 
 def detect_user_language(text: str, current_lang: str = "English") -> str:
-    """Detect user's preferred language between English and Hindi (Devanagari / Hinglish)."""
+    """Detect actual language, preserving preference only for neutral text."""
     if re.search(r"[\u0900-\u097F]", text):
         return "हिन्दी"
-    hinglish_cues = ("mujhe", "mera", "meri", "kar do", "chahiye", "hai", "hain", "nahi", "galat", "badalna", "pata", "naam")
+    hinglish_cues = ("mujhe", "mera", "meri", "kar do", "chahiye", "hai", "hain", "nahi", "galat", "badalna", "pata", "naam", "kya", "kyun")
     low = text.lower()
-    if sum(1 for c in hinglish_cues if re.search(rf"\b{re.escape(c)}\b", low)) >= 2:
+    if sum(1 for c in hinglish_cues if re.search(rf"\b{re.escape(c)}\b", low)) >= 1:
         return "हिन्दी"
-    return "English" if current_lang not in ("English", "हिन्दी") else current_lang
+    english_cues = ("the", "what", "where", "when", "how", "yes", "no", "please", "my ", "i ", "is ", "name")
+    if any(c in f" {low} " for c in (f" {c.strip()} " for c in english_cues)):
+        return "English"
+    if current_lang in ("English", "हिन्दी"):
+        return current_lang
+    return "English"
 
 
 INDIAN_STATES_AND_UTS = (
@@ -280,6 +285,40 @@ INDIAN_STATES_AND_UTS = (
     "uttar pradesh", "uttarakhand", "west bengal", "delhi", "jammu and kashmir",
     "ladakh", "chandigarh", "puducherry", "andaman and nicobar", "lakshadweep",
 )
+
+
+INDIAN_CITY_STATES = {
+    "ahmedabad": "Gujarat",
+    "bengaluru": "Karnataka",
+    "bangalore": "Karnataka",
+    "bhopal": "Madhya Pradesh",
+    "chennai": "Tamil Nadu",
+    "delhi": "Delhi",
+    "guwahati": "Assam",
+    "howrah": "West Bengal",
+    "hyderabad": "Telangana",
+    "jaipur": "Rajasthan",
+    "kochi": "Kerala",
+    "kolkata": "West Bengal",
+    "lucknow": "Uttar Pradesh",
+    "mumbai": "Maharashtra",
+    "new delhi": "Delhi",
+    "patna": "Bihar",
+    "pune": "Maharashtra",
+    "thiruvananthapuram": "Kerala",
+}
+
+
+def is_location_statement(text: str) -> bool:
+    """Identify common location statements so they are not extracted as names."""
+    return bool(
+        re.search(
+            r"\b(?:i\s+am|i'm|we\s+are|we're)\s+(?:from|in|based\s+in|located\s+in)\b|"
+            r"^\s*(?:from|located\s+in)\b|मैं\s+.+\s+से\s+हूँ",
+            text.strip(),
+            re.IGNORECASE,
+        )
+    )
 
 
 def extract_state_and_district(text: str) -> tuple[str | None, str | None]:
@@ -305,6 +344,22 @@ def extract_state_and_district(text: str) -> tuple[str | None, str | None]:
             if p.lower() != found_state.lower() and len(p) <= 35:
                 found_district = p
                 break
+
+    location_match = re.search(
+        r"\b(?:i\s+am|i'm|we\s+are|we're)\s+(?:from|in|based\s+in|located\s+in)\s+"
+        r"([^\n,.;।]+?)(?=\s+(?:and|but|hai|है|हूँ)\b|[,.;।]|$)|"
+        r"^\s*(?:from|located\s+in)\s+([^\n,.;।]+?)(?=\s+(?:and|but|hai|है|हूँ)\b|[,.;।]|$)",
+        text,
+        re.IGNORECASE,
+    )
+    if not found_district and location_match:
+        location = next((part for part in location_match.groups() if part), "").strip(" .।,")
+        mapped_state = INDIAN_CITY_STATES.get(location.lower())
+        if mapped_state:
+            found_district = location
+            found_state = found_state or mapped_state
+        elif not found_state and location:
+            found_district = location
     return found_state, found_district
 
 
@@ -465,25 +520,12 @@ def extract_non_sensitive_entities(
         if m:
             extracted["age"] = m.group(1)
 
-    # State
-    if "state" in schema_by_key:
-        m = re.search(
-            r"(?:state\s*(?:is|:)?|live in|from|mera state|मेरा राज्य|राज्य)\s+([^\n,.;।]+?)(?=\s+(?:hai|है|and|district|age)\b|[,.;।]|$)",
-            normalized,
-            re.IGNORECASE,
-        )
-        if m:
-            extracted["state"] = m.group(1).strip()
-
-    # District (supports Devanagari like 'मेरा जिला हावड़ा है' & Hinglish 'Mera district Howrah hai')
-    if "district" in schema_by_key:
-        m = re.search(
-            r"(?:district\s*(?:is|:)?|mera district|मेरा जिला|मेरा ज़िला|जिला|ज़िला|জেলা)\s*([^\n,.;।]+?)(?=\s+(?:hai|है|हूँ)\b|[,.;।]|$)",
-            normalized,
-            re.IGNORECASE,
-        )
-        if m:
-            extracted["district"] = m.group(1).strip()
+    # Resolve a stated city to its district/city and, where known, its state.
+    location_state, location_district = extract_state_and_district(normalized)
+    if location_state and "state" in schema_by_key:
+        extracted["state"] = location_state
+    if location_district and "district" in schema_by_key:
+        extracted["district"] = location_district
 
     # Name (handles 'My first name is Rahul', 'You can call me Rahul', 'My surname is Kundu', 'The family name is Kundu', etc.)
     first_pat = re.search(
@@ -507,7 +549,7 @@ def extract_non_sensitive_entities(
 
     if "first_name" not in extracted and "last_name" not in extracted:
         name_patterns = [
-            r"(?:my name is|name is|i am|it's|its|name\s*:)\s*([^\n,.;।]+?)(?=\s+(?:hai|and|aur|mobile|phone|email|address|at|age|state|district)\b|[,.;।]|$)",
+            r"(?:my name is|name is|i am(?!\s+(?:from|in|at|based|located)\b)|it's|its|name\s*:)\s*([^\n,.;।]+?)(?=\s+(?:hai|and|aur|mobile|phone|email|address|at|age|state|district)\b|[,.;।]|$)",
             r"(?:mera naam|मेरा नाम|naam|नाम)\s*[:\-]?\s*([^\n,.;।]+?)(?=\s+(?:hai|हूँ|है|mobile|मोबाइल|email|address|पता)\b|[,.;।]|$)",
         ]
         for pat in name_patterns:
@@ -544,6 +586,8 @@ def extract_non_sensitive_entities(
         and not schema_by_key[current_field].get("sensitive")
         and current_field not in extracted
         and len(normalized) <= 120
+        and not (is_location_statement(normalized) and current_field in ("first_name", "last_name", "full_name"))
+        and not (is_location_statement(normalized) and current_field in ("state", "district"))
     ):
         clean_val = re.sub(
             r"^(?:it\s+is|its|it's|you\s+can\s+call\s+me|call\s+me|my\s+(?:first\s+name|last\s+name|surname|family\s+name|name|age|state|district|address)\s+is|(?:the\s+)?family\s+name\s+is|i\s+live\s+in|i\s+am\s+from|i\s+am|mera\s+\w+\s+hai|मेरा\s+\S+\s*)\s*",

@@ -109,17 +109,21 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang_cfg: dict[str, Any]) -> tupl
         recognizer = sr.Recognizer()
         with sr.AudioFile(io.BytesIO(audio_bytes)) as source:
             audio_data = recognizer.record(source)
-        locale = "hi-IN" if lang_cfg["code"] == "hi" else "en-IN"
-        raw_res = recognizer.recognize_google(audio_data, language=locale, show_all=True)
-        if isinstance(raw_res, dict) and raw_res.get("alternative"):
-            best = raw_res["alternative"][0]
-            conf = best.get("confidence")
-            if conf is not None and float(conf) < 0.45:
+        candidates: list[tuple[str, float]] = []
+        for locale in ("en-IN", "hi-IN"):
+            raw_res = recognizer.recognize_google(audio_data, language=locale, show_all=True)
+            if isinstance(raw_res, dict):
+                for alt in raw_res.get("alternative", [])[:2]:
+                    text = str(alt.get("transcript", "")).strip()
+                    if text:
+                        candidates.append((text, float(alt.get("confidence", 0.5))))
+            elif isinstance(raw_res, str) and raw_res.strip():
+                candidates.append((raw_res.strip(), 0.5))
+        if candidates:
+            best_text, best_conf = max(candidates, key=lambda item: item[1])
+            if best_conf < 0.45:
                 return None, "Low speech recognition confidence — please repeat clearly or type."
-            text = str(best.get("transcript", "")).strip()
-            return (text if text else None), None
-        if isinstance(raw_res, str) and raw_res.strip():
-            return raw_res.strip(), None
+            return best_text, None
         return None, "Could not recognize speech clearly — please repeat."
     except Exception as exc:
         return None, str(exc)
@@ -184,12 +188,13 @@ def init_session_state() -> None:
 
 def _apply_agent_response(data: dict[str, Any], sites: dict[str, Any]) -> None:
     pref_lang = data.get("preferred_language") or st.session_state.language
-    lang_cfg = LANGUAGES.get(pref_lang, LANGUAGES[st.session_state.language])
+    if pref_lang not in LANGUAGES:
+        pref_lang = "हिन्दी" if pref_lang.lower() in ("hindi", "hi", "हिन्दी") else "English"
+    st.session_state.language = pref_lang
+    lang_cfg = LANGUAGES[pref_lang]
     st.session_state.agent_state = data
     msg = data.get("assistant_message", "")
     speech_txt = data.get("speech_text") or msg
-    if re.search(r"[\u0900-\u097F]", speech_txt):
-        lang_cfg = LANGUAGES["हिन्दी"]
     st.session_state.reply_text = msg
     st.session_state.reply_source = data.get("reply_source", "")
     if data.get("latest_screenshot"):
@@ -231,7 +236,11 @@ def send_turn_to_backend(message: str, sites: dict[str, Any]) -> None:
         if resp.status_code == 200:
             _apply_agent_response(resp.json(), sites)
         else:
-            st.session_state.reply_text = f"Backend returned status {resp.status_code}."
+            try:
+                error = resp.json().get("detail") or resp.json().get("error")
+            except ValueError:
+                error = None
+            st.session_state.reply_text = str(error or f"Backend returned status {resp.status_code}.")
     except Exception as exc:
         st.session_state.reply_text = f"Could not reach LangGraph backend: {exc}"
 
@@ -455,7 +464,11 @@ def main() -> None:
                         _apply_agent_response(r.json(), sites)
                         st.rerun()
                     else:
-                        st.error(r.json().get("error", "Validation failed."))
+                        try:
+                            error = r.json().get("detail") or r.json().get("error")
+                        except ValueError:
+                            error = None
+                        st.error(error or f"Backend returned status {r.status_code}.")
 
         # 1.5. Spoken Email Confirmation + Manual Fallback
         elif pending_type == "email_confirm":
@@ -485,6 +498,8 @@ def main() -> None:
                     if r.status_code == 200:
                         _apply_agent_response(r.json(), sites)
                         st.rerun()
+                    else:
+                        st.error(r.json().get("detail", f"Backend returned status {r.status_code}."))
                 if cb2.button("No, Leave Unchecked", use_container_width=True):
                     r = requests.post(
                         f"{BACKEND_URL}/agent/checkbox",
@@ -494,6 +509,8 @@ def main() -> None:
                     if r.status_code == 200:
                         _apply_agent_response(r.json(), sites)
                         st.rerun()
+                    else:
+                        st.error(r.json().get("detail", f"Backend returned status {r.status_code}."))
 
         # 3. Dynamic Dropdown / Radio Selector
         elif pending_type in ("dropdown", "radio") and pending_fk:
@@ -511,6 +528,8 @@ def main() -> None:
                         if r.status_code == 200:
                             _apply_agent_response(r.json(), sites)
                             st.rerun()
+                        else:
+                            st.error(r.json().get("detail", f"Backend returned status {r.status_code}."))
 
         # Document Upload Consent
         if any(f.get("input_type") == "file" for f in schema):
@@ -542,6 +561,8 @@ def main() -> None:
                         if r.status_code == 200:
                             _apply_agent_response(r.json(), sites)
                             st.rerun()
+                        else:
+                            st.error(r.json().get("detail", f"Backend returned status {r.status_code}."))
 
                 verbal_ok = bool(agent_state.get("user_verbal_confirmed", False))
                 verbal_icon = "✅" if verbal_ok else "⏳"
@@ -569,6 +590,8 @@ def main() -> None:
                             if r.status_code == 200:
                                 _apply_agent_response(r.json(), sites)
                                 st.rerun()
+                            else:
+                                st.error(r.json().get("detail", f"Backend returned status {r.status_code}."))
 
     # RIGHT PANEL
     with right_col:

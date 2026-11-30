@@ -149,6 +149,7 @@ class VoxSevaAgentState(TypedDict, total=False):
     last_schema_signature: str
     unchanged_loop_count: int
     verified_field_values: dict[str, str]
+    field_statuses: dict[str, dict[str, Any]]
     user_state: str | None
     user_district: str | None
     pending_discovery_problem: str | None

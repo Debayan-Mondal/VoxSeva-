@@ -14,12 +14,19 @@ from assistant import (
     extract_non_sensitive_entities,
     extract_state_and_district,
     is_question_or_info_request,
+    is_location_statement,
     is_valid_email,
     normalize_spoken_email,
     redact_sensitive_from_text,
 )
 from backend.browser import load_sites, playwright_manager
-from backend.llm import extract_field_with_llm, format_speech_text, reason_with_langchain_llm
+from backend.llm import (
+    LLM_MODEL,
+    extract_field_with_llm,
+    format_speech_text,
+    generate_assistant_response_with_llm,
+    reason_with_langchain_llm,
+)
 from backend.state import VoxSevaAgentState, get_sensitive_keys, get_sensitive_value
 from backend.tools import (
     analyse_form_requirements,
@@ -39,6 +46,50 @@ MAX_FIELD_RETRIES = 2
 _checkpointer = MemorySaver()
 
 
+def _build_form_progress(state: VoxSevaAgentState) -> dict[str, Any]:
+    """Summarize completion state without exposing values, especially sensitive ones."""
+    verified = state.get("verified_field_values", {})
+    collected = state.get("collected_data", {})
+    sensitive_provided = set(state.get("sensitive_fields_provided", []))
+    decisions = state.get("checkbox_decisions", {})
+    field_statuses: dict[str, str] = {}
+    required_total = 0
+    required_verified = 0
+
+    for field in state.get("detected_schema", []):
+        key = field["field_key"]
+        required = bool(field.get("required")) and field.get("input_type") != "file"
+        if required:
+            required_total += 1
+
+        if field.get("input_type") == "checkbox":
+            is_verified = bool(decisions.get(key)) and verified.get(key) in ("true", "checked", "1")
+        elif field.get("sensitive"):
+            is_verified = verified.get(key) == "verified"
+        else:
+            expected = str(collected.get(key, "")).strip()
+            is_verified = bool(expected) and verified.get(key, "").strip().lower() == expected.lower()
+
+        if is_verified:
+            status = "verified"
+            if required:
+                required_verified += 1
+        elif field.get("sensitive") and key in sensitive_provided:
+            status = "provided_unverified"
+        elif required:
+            status = "needs_input"
+        else:
+            status = "optional"
+        field_statuses[key] = status
+
+    return {
+        "required_total": required_total,
+        "required_verified": required_verified,
+        "required_remaining": required_total - required_verified,
+        "fields": field_statuses,
+    }
+
+
 def _msg(lang: str, en: str, hi: str) -> str:
     return hi if lang == "हिन्दी" else en
 
@@ -51,8 +102,7 @@ def _build_state_summary(state: VoxSevaAgentState) -> dict[str, Any]:
         "pending_field_key": state.get("pending_field_key"),
         "pending_input_type": state.get("pending_input_type"),
         "pending_options": state.get("pending_options", []),
-        "collected_data": state.get("collected_data", {}),
-        "sensitive_fields_provided": state.get("sensitive_fields_provided", []),
+        "form_progress": _build_form_progress(state),
         "missing_fields": state.get("missing_fields", []),
         "schema_fields": [
             {
@@ -212,7 +262,7 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
             "next_node": "save_and_resume_application",
         }
 
-    is_switch = bool(decision and decision.intent in ("switch_or_pause_service", "service_discovery"))
+    is_switch = bool(decision and decision.intent == "switch_or_pause_service")
     if state.get("selected_service") and (
         is_switch
         or any(p in low_msg for p in ("before that", "complain about", "waterlogging", "other service", "another service", "इसके अलावा"))
@@ -362,6 +412,26 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
         if decision and decision.user_district:
             dist_name = decision.user_district
         if svc:
+            supported_discovery = discover_indian_government_service.invoke(
+                {
+                    "problem_description": raw_msg,
+                    "state": st_name,
+                    "district_or_city": dist_name,
+                }
+            )
+            if supported_discovery.get("location_required") and not st_name:
+                return {
+                    "application_id": app_id,
+                    "preferred_language": pref_lang,
+                    "original_request": state.get("original_request") or safe_msg,
+                    "conversation_history": history,
+                    "pending_discovery_problem": safe_msg,
+                    "user_state": None,
+                    "user_district": dist_name,
+                    "current_intent": "service_discovery",
+                    "reply_source": source_tag,
+                    "next_node": "discover_unlisted_service",
+                }
             return {
                 "application_id": app_id,
                 "preferred_language": pref_lang,
@@ -431,7 +501,14 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
     # Try structured LLM field extraction for the active pending field first
     if pending_fk:
         fmeta = next((f for f in schema if f["field_key"] == pending_fk), None)
-        if fmeta and not fmeta.get("sensitive"):
+        if (
+            fmeta
+            and not fmeta.get("sensitive")
+            and not (
+                is_location_statement(raw_msg)
+                and pending_fk in ("first_name", "last_name", "full_name")
+            )
+        ):
             llm_ext = extract_field_with_llm(safe_msg, pending_fk, fmeta.get("label", pending_fk), history)
             if llm_ext:
                 if llm_ext.needs_clarification or llm_ext.confidence == "low":
@@ -453,6 +530,8 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
 
     if decision and decision.extracted_fields:
         for k, v in decision.extracted_fields.items():
+            if is_location_statement(raw_msg) and k in ("first_name", "last_name", "full_name"):
+                continue
             if v and not any(f["field_key"] == k and f.get("sensitive") for f in schema):
                 collected.setdefault(k, v.strip())
 
@@ -540,18 +619,6 @@ async def discover_unlisted_service(state: VoxSevaAgentState) -> dict[str, Any]:
     user_state = state.get("user_state")
     user_district = state.get("user_district")
 
-    if not user_state:
-        return {
-            "application_state": "Awaiting User Input",
-            "pending_input_type": "text",
-            "assistant_message": _msg(
-                pref_lang,
-                "I can help you find the right government portal or complaint channel. Which state are you from? (You can also mention your city or district.)",
-                "मैं आपको सही सरकारी पोर्टल या शिकायत चैनल खोजने में मदद कर सकता हूँ। आप किस राज्य से हैं? (आप अपना शहर या जिला भी बता सकते हैं।)",
-            ),
-            "next_node": "update_application_status",
-        }
-
     discovery = discover_indian_government_service.invoke(
         {
             "problem_description": problem,
@@ -560,7 +627,8 @@ async def discover_unlisted_service(state: VoxSevaAgentState) -> dict[str, Any]:
         }
     )
 
-    direct_key = discovery.get("direct_portal_key")
+    supported_keys = set(load_sites().keys())
+    direct_key = discovery.get("direct_portal_key") if discovery.get("direct_portal_key") in supported_keys else None
     helpline = f" Helpline: {discovery['official_helpline']}." if discovery.get("official_helpline") else ""
     paused_note = (
         _msg(
@@ -572,6 +640,19 @@ async def discover_unlisted_service(state: VoxSevaAgentState) -> dict[str, Any]:
         else ""
     )
 
+    if direct_key and discovery.get("location_required", False) and not user_state:
+        return {
+            "application_state": "SERVICE_DISCOVERY",
+            "pending_discovery_problem": problem,
+            "pending_input_type": "text",
+            "assistant_message": _msg(
+                pref_lang,
+                "I found a supported application form for this issue. Which state and district or city are you in?",
+                "इस समस्या के लिए मुझे समर्थित आवेदन फ़ॉर्म मिला है। आप किस राज्य और जिले या शहर में हैं?",
+            ),
+            "next_node": "update_application_status",
+        }
+
     if direct_key:
         return {
             "selected_service": direct_key,
@@ -581,17 +662,24 @@ async def discover_unlisted_service(state: VoxSevaAgentState) -> dict[str, Any]:
             "next_node": "inspect_website",
         }
 
+    link_only_note = _msg(
+        pref_lang,
+        "This issue is not available as a supported form in VoxSeva. The relevant official website is:",
+        "यह समस्या VoxSeva के समर्थित फ़ॉर्म में उपलब्ध नहीं है। संबंधित आधिकारिक वेबसाइट:",
+    )
     msg = _msg(
         pref_lang,
         (
+            f"{link_only_note} **{discovery['official_portal_name']}**: {discovery['verified_official_url']}. "
             f"For '{problem}' in {user_state}"
             f"{f' ({user_district})' if user_district else ''}, this is handled by **{discovery['responsible_department']}** "
-            f"({discovery['government_level']} level). Verified portal: {discovery['official_portal_name']} ({discovery['verified_official_url']})."
+            f"({discovery['government_level']} level)."
             f"{helpline} {discovery['guidance']}{paused_note}"
         ),
         (
+            f"{link_only_note} **{discovery['official_portal_name']}**: {discovery['verified_official_url']}। "
             f"{user_state} में '{problem}' के लिए संबंधित विभाग **{discovery['responsible_department']}** ({discovery['government_level']}) है। "
-            f"सत्यापित पोर्टल: {discovery['official_portal_name']} ({discovery['verified_official_url']})।{helpline} {paused_note}"
+            f"{helpline} {paused_note}"
         ),
     )
     return {
@@ -616,7 +704,7 @@ async def identify_service(state: VoxSevaAgentState) -> dict[str, Any]:
 
 async def inspect_website_node(state: VoxSevaAgentState) -> dict[str, Any]:
     svc = state.get("selected_service") or ""
-    res = await playwright_manager.inspect_site(svc, re_inspect=False)
+    res = await playwright_manager.inspect_site(svc, re_inspect=False, session_id=state.get("session_id", ""))
     if res.get("security_blocked"):
         return {
             "security_blocked": True,
@@ -707,6 +795,7 @@ async def handle_correction(state: VoxSevaAgentState) -> dict[str, Any]:
 
 async def handle_checkbox(state: VoxSevaAgentState) -> dict[str, Any]:
     fk = state.get("pending_field_key")
+    session_id = state.get("session_id", "")
     decisions = state.get("checkbox_decisions", {})
     schema = state.get("detected_schema", [])
     fmeta = next((f for f in schema if f["field_key"] == fk), None)
@@ -724,11 +813,15 @@ async def handle_checkbox(state: VoxSevaAgentState) -> dict[str, Any]:
                     "frame_index": int(fmeta.get("frame_index", 0)),
                 }
             ],
+            session_id=session_id,
         )
-        return {
-            "latest_screenshot": res.get("latest_screenshot") or state.get("latest_screenshot"),
-            "next_node": "determine_next_action",
-        }
+        updates = await rescan_form_state(state)
+        updates["latest_screenshot"] = (
+            res.get("latest_screenshot")
+            or updates.get("latest_screenshot")
+            or state.get("latest_screenshot")
+        )
+        return updates
     return {"next_node": "determine_next_action"}
 
 
@@ -764,41 +857,99 @@ async def execute_form_action(state: VoxSevaAgentState) -> dict[str, Any]:
             )
 
     if actions:
-        res = await playwright_manager.interact_fields(svc, actions)
-        updated_schema = schema
-        if not res.get("browser_unavailable"):
-            re_res = await playwright_manager.inspect_site(svc, re_inspect=True)
-            if re_res.get("fields"):
-                updated_schema = re_res["fields"]
-        valid_keys = {f["field_key"] for f in updated_schema}
-        pruned_collected = {k: v for k, v in collected.items() if k in valid_keys} if valid_keys else collected
-        verified = await playwright_manager.verify_field_values(updated_schema)
-        return {
-            "detected_schema": updated_schema,
-            "collected_data": pruned_collected,
-            "verified_field_values": verified,
-            "latest_screenshot": res.get("latest_screenshot") or state.get("latest_screenshot"),
-            "used_fallback": bool(res.get("used_fallback", state.get("used_fallback", False))),
-            "tool_results": res.get("results", []),
-            "next_node": "determine_next_action",
-        }
+        res = await playwright_manager.interact_fields(svc, actions, session_id=session_id)
+        refreshed = await rescan_form_state(state)
+        refreshed.update(
+            {
+                "latest_screenshot": res.get("latest_screenshot") or refreshed.get("latest_screenshot"),
+                "used_fallback": bool(res.get("used_fallback", state.get("used_fallback", False))),
+                "tool_results": res.get("results", []),
+            }
+        )
+        return refreshed
     return {"next_node": "determine_next_action"}
+
+
+async def rescan_form_state(state: VoxSevaAgentState) -> dict[str, Any]:
+    """Re-inspect the active portal after an answer to find newly revealed form fields."""
+    svc = state.get("selected_service") or ""
+    if not svc:
+        return {"next_node": "determine_next_action"}
+
+    session_id = state.get("session_id", "")
+    result = await playwright_manager.inspect_site(svc, re_inspect=True, session_id=session_id)
+    if result.get("security_blocked"):
+        return {
+            "security_blocked": True,
+            "security_reason": result.get("security_reason"),
+            "latest_screenshot": result.get("latest_screenshot") or state.get("latest_screenshot"),
+            "pending_input_type": "blocked",
+            "assistant_message": result.get("security_reason", "Portal requires manual completion."),
+            "next_node": "update_application_status",
+        }
+    if result.get("status") == "error" or not result.get("fields"):
+        return {
+            "error_info": result.get("error", "Could not rescan portal fields."),
+            "verified_field_values": {},
+            "assistant_message": (
+                f"Your response was recorded, but I could not rescan the form "
+                f"({result.get('error', 'no fields found')}). Please try again."
+            ),
+            "next_node": "update_application_status",
+        }
+
+    schema = result["fields"]
+    valid_keys = {field["field_key"] for field in schema}
+    collected = state.get("collected_data", {})
+    filtered_collected = {key: value for key, value in collected.items() if key in valid_keys}
+    verified = await playwright_manager.verify_field_values(schema, session_id=session_id)
+    sensitive_provided = get_sensitive_keys(session_id)
+    progress_state = {
+        **state,
+        "detected_schema": schema,
+        "collected_data": filtered_collected,
+        "verified_field_values": verified,
+        "sensitive_fields_provided": sensitive_provided,
+    }
+    return {
+        "detected_schema": schema,
+        "collected_data": filtered_collected,
+        "verified_field_values": verified,
+        "sensitive_fields_provided": sensitive_provided,
+        "field_statuses": _build_form_progress(progress_state)["fields"],
+        "error_info": None,
+        "website_inspection": result,
+        "latest_screenshot": result.get("latest_screenshot") or state.get("latest_screenshot"),
+        "used_fallback": bool(result.get("used_fallback", state.get("used_fallback", False))),
+        "next_node": "determine_next_action",
+    }
 
 
 async def determine_next_action(state: VoxSevaAgentState) -> dict[str, Any]:
     """Inspect remaining missing/invalid fields and decide the next question or review."""
     iters = int(state.get("iteration_count", 0)) + 1
-    if iters > MAX_AGENT_ITERATIONS:
-        return {
-            "iteration_count": iters,
-            "assistant_message": "Let's pause here so you can review or continue manually.",
-            "next_node": "update_application_status",
-        }
-
     session_id = state.get("session_id", "")
     schema = state.get("detected_schema", [])
     collected = state.get("collected_data", {})
     decisions = state.get("checkbox_decisions", {})
+    if iters > MAX_AGENT_ITERATIONS:
+        completion = check_form_completion.invoke(
+            {
+                "session_id": session_id,
+                "detected_schema": schema,
+                "collected_data": collected,
+                "checkbox_decisions": decisions,
+                "verified_field_values": state.get("verified_field_values", {}),
+            }
+        )
+        return {
+            "iteration_count": iters,
+            "application_state": "PAUSED",
+            "missing_fields": completion.get("missing_fields", []),
+            "assistant_message": "I saved the information collected so far. The remaining required fields are incomplete, so I have paused this application; you can continue later.",
+            "next_node": "update_application_status",
+        }
+
     sens_provided = get_sensitive_keys(session_id)
 
     completion = check_form_completion.invoke(
@@ -807,6 +958,7 @@ async def determine_next_action(state: VoxSevaAgentState) -> dict[str, Any]:
             "detected_schema": schema,
             "collected_data": collected,
             "checkbox_decisions": decisions,
+            "verified_field_values": state.get("verified_field_values", {}),
         }
     )
     missing = completion.get("missing_fields", [])
@@ -815,6 +967,23 @@ async def determine_next_action(state: VoxSevaAgentState) -> dict[str, Any]:
 
     if invalid:
         bad_fk, err_txt = next(iter(invalid.items()))
+        bad_field = next((f for f in schema if f["field_key"] == bad_fk), {})
+        if bad_field.get("sensitive") and "could not be verified" in err_txt.lower():
+            return {
+                "iteration_count": iters,
+                "sensitive_fields_provided": sens_provided,
+                "missing_fields": missing,
+                "pending_field_key": None,
+                "pending_input_type": "text",
+                "application_state": "Collecting Information",
+                "error_info": err_txt,
+                "assistant_message": (
+                    f"I received your {bad_field.get('label', bad_fk)} securely, but could not verify "
+                    "that the demo form accepted it. You do not need to send it again. Say “retry” "
+                    "and I will try filling the form again."
+                ),
+                "next_node": "update_application_status",
+            }
         return {
             "iteration_count": iters,
             "sensitive_fields_provided": sens_provided,
@@ -848,7 +1017,9 @@ async def determine_next_action(state: VoxSevaAgentState) -> dict[str, Any]:
     if itype == "checkbox":
         cb_list = inspect_checkbox_options.invoke({"detected_schema": schema})
         cb_info = next((c for c in cb_list if c["field_key"] == next_fk), {"field_key": next_fk, "label": fmeta["label"]})
-        q_txt = request_checkbox_confirmation.invoke({"field_label": fmeta["label"], "required": bool(fmeta.get("required"))})
+        q_txt = request_checkbox_confirmation.invoke(
+            {"field_label": fmeta["label"], "required": bool(fmeta.get("required"))}
+        )
         return {
             "iteration_count": iters,
             "sensitive_fields_provided": sens_provided,
@@ -866,7 +1037,9 @@ async def determine_next_action(state: VoxSevaAgentState) -> dict[str, Any]:
     if itype in ("select", "radio"):
         dd = inspect_dropdown_options.invoke({"detected_schema": schema, "field_key": next_fk})
         opts = dd.get("options", [])
-        q_txt = ask_user.invoke({"field_label": fmeta["label"], "field_key": next_fk, "sensitive": False, "options": opts})
+        q_txt = ask_user.invoke(
+            {"field_label": fmeta["label"], "field_key": next_fk, "sensitive": False, "options": opts}
+        )
         return {
             "iteration_count": iters,
             "sensitive_fields_provided": sens_provided,
@@ -883,7 +1056,9 @@ async def determine_next_action(state: VoxSevaAgentState) -> dict[str, Any]:
 
     if fmeta.get("sensitive"):
         why = SENSITIVE_WHY_EXPLANATIONS.get(next_fk, f"Your {fmeta['label']} is required.")
-        q_txt = ask_user.invoke({"field_label": fmeta["label"], "field_key": next_fk, "sensitive": True})
+        q_txt = ask_user.invoke(
+            {"field_label": fmeta["label"], "field_key": next_fk, "sensitive": True}
+        )
         return {
             "iteration_count": iters,
             "sensitive_fields_provided": sens_provided,
@@ -898,7 +1073,9 @@ async def determine_next_action(state: VoxSevaAgentState) -> dict[str, Any]:
             "next_node": "update_application_status",
         }
 
-    q_txt = ask_user.invoke({"field_label": fmeta["label"], "field_key": next_fk, "sensitive": False})
+    q_txt = ask_user.invoke(
+        {"field_label": fmeta["label"], "field_key": next_fk, "sensitive": False}
+    )
     return {
         "iteration_count": iters,
         "sensitive_fields_provided": sens_provided,
@@ -916,6 +1093,43 @@ async def determine_next_action(state: VoxSevaAgentState) -> dict[str, Any]:
 
 async def prepare_review(state: VoxSevaAgentState) -> dict[str, Any]:
     pref_lang = state.get("preferred_language") or state.get("language") or "English"
+    session_id = state.get("session_id", "")
+    svc = state.get("selected_service") or ""
+    schema = state.get("detected_schema", [])
+    if svc:
+        re_res = await playwright_manager.inspect_site(svc, re_inspect=True, session_id=session_id)
+        if re_res.get("fields"):
+            schema = re_res["fields"]
+        verified = await playwright_manager.verify_field_values(schema, session_id=session_id)
+    else:
+        verified = state.get("verified_field_values", {})
+    completion = check_form_completion.invoke(
+        {
+            "session_id": session_id,
+            "detected_schema": schema,
+            "collected_data": state.get("collected_data", {}),
+            "checkbox_decisions": state.get("checkbox_decisions", {}),
+            "verified_field_values": verified,
+        }
+    )
+    if not completion.get("complete"):
+        missing = completion.get("missing_fields", [])
+        invalid = completion.get("invalid_fields", {})
+        detail = ", ".join(missing) or ", ".join(invalid.keys()) or "required information"
+        msg = _msg(
+            pref_lang,
+            f"Review cannot be opened yet. The website still requires: {detail}.",
+            f"अभी समीक्षा नहीं खोली जा सकती। वेबसाइट पर ये विवरण अभी बाकी हैं: {detail}।",
+        )
+        return {
+            "detected_schema": schema,
+            "verified_field_values": verified,
+            "missing_fields": missing,
+            "application_state": "Collecting Information",
+            "pending_input_type": "text",
+            "assistant_message": msg,
+            "next_node": "determine_next_action",
+        }
     summary = prepare_application_review.invoke(
         {
             "session_id": state.get("session_id", ""),
@@ -943,12 +1157,39 @@ async def await_user_confirmation(state: VoxSevaAgentState) -> dict[str, Any]:
 
 async def update_application_status(state: VoxSevaAgentState) -> dict[str, Any]:
     history = list(state.get("conversation_history", []))
-    msg = state.get("assistant_message", "")
     pref_lang = state.get("preferred_language") or state.get("language") or "English"
+    draft = redact_sensitive_from_text(state.get("assistant_message", ""))
+    msg = (
+        generate_assistant_response_with_llm(
+            response_draft=draft,
+            language=pref_lang,
+            context={
+                "selected_service": state.get("selected_service"),
+                "application_state": state.get("application_state"),
+                "pending_field_key": state.get("pending_field_key"),
+                "pending_input_type": state.get("pending_input_type"),
+                "pending_options": state.get("pending_options", []),
+                "form_progress": _build_form_progress(state),
+                "missing_fields": state.get("missing_fields", []),
+                "error_info": state.get("error_info"),
+                "reference_number": state.get("reference_number"),
+            },
+        )
+        if draft
+        else ""
+    )
     speech_ready = format_speech_text(msg, pref_lang) if msg else ""
     if msg:
         history.append({"role": "assistant", "text": redact_sensitive_from_text(msg)})
-    return {"conversation_history": history, "speech_text": speech_ready, "iteration_count": 0}
+    return {
+        "assistant_message": msg,
+        "reply_source": f"Gemini ({LLM_MODEL})" if msg else state.get("reply_source", ""),
+        "conversation_history": history,
+        "speech_text": speech_ready,
+        "preferred_language": pref_lang,
+        "language": pref_lang,
+        "iteration_count": 0,
+    }
 
 
 def _route_next(state: VoxSevaAgentState) -> str:
