@@ -8,6 +8,9 @@ import requests
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+
+load_dotenv()
 
 from assistant import validate_sensitive_value
 from backend.browser import load_sites, playwright_manager, render_mock_form_html

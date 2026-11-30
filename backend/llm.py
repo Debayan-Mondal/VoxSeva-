@@ -11,31 +11,6 @@ from assistant import strip_markdown_for_speech
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 LLM_MODEL = (os.getenv("LLM_MODEL") or os.getenv("GEMINI_MODEL") or "gemini-2.0-flash").strip()
 
-SPEECH_FORMATTER_SYSTEM_PROMPT = (
-    "You are VoxSeva's speech response formatter.\n"
-    "Your task is to convert the provided assistant response into clean, natural, human-readable plain text suitable for text-to-speech.\n"
-    "Strict requirements:\n"
-    "- Output only plain text.\n"
-    "- Do not use Markdown.\n"
-    "- Do not use headings, bullet points, numbered lists, tables, or code blocks.\n"
-    "- Do not include HTML, XML, JSON, or programming syntax.\n"
-    "- Do not include asterisks, hash symbols, backticks, or unnecessary formatting characters.\n"
-    "- Remove unnecessary special symbols that cannot be naturally spoken.\n"
-    "- Preserve the original meaning and important information.\n"
-    "- Do not invent additional facts or instructions.\n"
-    "- Do not change the user's provided information.\n"
-    "- Maintain the language of the original assistant response.\n"
-    "- If the response is in Hindi, produce natural Hindi in Devanagari script.\n"
-    "- If the response is in English, produce natural English.\n"
-    "- Preserve email addresses, URLs, dates, numbers, and other structured information accurately.\n"
-    "- Convert symbols into natural spoken representations only when necessary for speech.\n"
-    "- Keep responses concise and easy to understand.\n"
-    "- Do not add introductory phrases such as 'Here is your response'.\n"
-    "- Do not return explanations about the formatting process.\n"
-    "- Return only the final speech-ready plain text."
-)
-
-
 class AgentDecision(BaseModel):
     """Structured decision returned by the LangChain LLM central brain."""
 
@@ -80,8 +55,8 @@ def get_chat_model(temperature: float = 0.0):
             model=LLM_MODEL,
             google_api_key=GEMINI_API_KEY,
             temperature=temperature,
-            timeout=15,
-            max_retries=2,
+            timeout=8,
+            max_retries=0,
         )
     except Exception:
         return None
@@ -139,15 +114,7 @@ def reason_with_langchain_llm(
         if isinstance(decision, AgentDecision):
             return decision, f"LangChain Gemini ({LLM_MODEL})"
     except Exception:
-        # Fallback to plain text JSON parsing if structured output is unsupported on a model variant
-        try:
-            resp = llm.invoke([SystemMessage(content=system_prompt + "\nReturn ONLY valid JSON matching AgentDecision."), HumanMessage(content=human_prompt)])
-            raw = str(resp.content or "").strip()
-            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
-            data = json.loads(raw)
-            return AgentDecision(**data), f"LangChain Gemini ({LLM_MODEL})"
-        except Exception:
-            pass
+        pass
 
     return None, "Deterministic Local Agent (Gemini Fallback)"
 
@@ -198,28 +165,13 @@ def generate_grounded_qa_with_langchain(
 
 def format_speech_text(assistant_message: str, language: str = "English") -> str:
     """
-    Convert the final assistant response into clean, plain, TTS-ready text using
-    Gemini's dedicated speech system prompt, falling back to local cleaning if unavailable.
+    Convert the final assistant response into clean, plain, TTS-ready text locally.
     Never alters underlying application state or structured data.
     """
     raw = (assistant_message or "").strip()
     if not raw:
         return ""
-    llm = get_chat_model(temperature=0.0)
-    if llm is None:
-        return strip_markdown_for_speech(raw)
-
-    try:
-        resp = llm.invoke(
-            [
-                SystemMessage(content=SPEECH_FORMATTER_SYSTEM_PROMPT),
-                HumanMessage(content=f"Target language: {language}\nAssistant response:\n{raw}"),
-            ]
-        )
-        cleaned = str(resp.content or "").strip()
-        return cleaned if cleaned else strip_markdown_for_speech(raw)
-    except Exception:
-        return strip_markdown_for_speech(raw)
+    return strip_markdown_for_speech(raw)
 
 
 def extract_field_with_llm(
