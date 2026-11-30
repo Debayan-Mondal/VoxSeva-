@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import html
 import io
 import json
 import os
@@ -33,7 +34,7 @@ LANGUAGES: dict[str, dict[str, Any]] = {
         "gtts_lang": "en",
         "portals_heading": "Connected Portals",
         "language_label": "Choose Language",
-        "yellow_box_title": "Live Agentic Browser View (Yellow Box)",
+        "yellow_box_title": "Live Form Filling",
         "yellow_box_empty": "Speak or type a request below. VoxSeva's LangGraph agent will inspect the portal, analyse fields, and guide you step-by-step.",
         "mic_label": "Push-to-Talk (Speak in English or हिन्दी / Hinglish)",
         "chat_label": "Type your message",
@@ -53,7 +54,7 @@ LANGUAGES: dict[str, dict[str, Any]] = {
         "gtts_lang": "hi",
         "portals_heading": "जुड़े हुए पोर्टल",
         "language_label": "भाषा चुनें",
-        "yellow_box_title": "लाइव एजेंटिक ब्राउज़र दृश्य (येलो बॉक्स)",
+        "yellow_box_title": "लाइव फ़ॉर्म भरना",
         "yellow_box_empty": "बोलकर या लिखकर बताएं कि आपको कौन सी सेवा चाहिए। VoxSeva पोर्टल का फ़ॉर्म स्वतः जांचेगा और मदद करेगा।",
         "mic_label": "पुश-टू-टॉक (हिन्दी / Hinglish या English में बोलें)",
         "chat_label": "अपना संदेश लिखें",
@@ -81,11 +82,15 @@ def load_sites_local() -> dict[str, Any]:
         return {}
 
 
-def check_backend_health() -> bool:
+def check_backend_health() -> tuple[bool, bool]:
     try:
-        return requests.get(f"{BACKEND_URL}/health", timeout=1.5).status_code == 200
+        response = requests.get(f"{BACKEND_URL}/health", timeout=1.5)
+        if response.status_code == 200:
+            health = response.json()
+            return True, bool(health.get("browser_ready", False))
+        return False, False
     except Exception:
-        return False
+        return False, False
 
 
 def get_portals(backend_ready: bool) -> dict[str, Any]:
@@ -197,8 +202,7 @@ def _apply_agent_response(data: dict[str, Any], sites: dict[str, Any]) -> None:
     speech_txt = data.get("speech_text") or msg
     st.session_state.reply_text = msg
     st.session_state.reply_source = data.get("reply_source", "")
-    if data.get("latest_screenshot"):
-        st.session_state.last_screenshot = data["latest_screenshot"]
+    st.session_state.last_screenshot = data.get("latest_screenshot")
     st.session_state.used_fallback = bool(data.get("used_fallback", False))
     st.session_state.audio_bytes = synthesize_tts(speech_txt, lang_cfg, slow=st.session_state.speak_slowly)
 
@@ -249,22 +253,105 @@ def inject_custom_css() -> None:
     st.markdown(
         """
         <style>
-        .stApp { background-color: #f8fafc; color: #0f172a; }
-        .vox-topnav {
-            background: linear-gradient(90deg, #0b5ed7 0%, #1d4ed8 100%);
-            color: #ffffff; padding: 14px 22px; border-radius: 12px; margin-bottom: 16px;
-            display: flex; justify-content: space-between; align-items: center;
+        :root {
+            --vox-ink: #14243a;
+            --vox-muted: #607087;
+            --vox-blue: #174a83;
+            --vox-blue-soft: #edf4fb;
+            --vox-teal: #087e78;
+            --vox-border: #dce5ee;
         }
-        .vox-topnav h1 { margin: 0; font-size: 28px; font-weight: 800; color: #ffffff; }
-        .vox-topnav p { margin: 2px 0 0 0; font-size: 14px; color: #dbeafe; }
-        .vox-badge-ready { background: #16a34a; color: #fff; padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 13px; }
-        .vox-badge-starting { background: #d97706; color: #fff; padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 13px; }
-        .vox-green-panel { background-color: #e8f5e9; border: 2px solid #2e7d32; border-radius: 12px; padding: 14px; color: #1b5e20; }
-        .vox-portal-card { background: #ffffff; border-left: 5px solid #2e7d32; border-radius: 8px; padding: 9px 11px; margin-bottom: 8px; font-size: 14px; color: #111827; }
-        .vox-yellow-box { background-color: #fffde7; border: 3px solid #fbc02d; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
-        .vox-transcript-box { background: #ffffff; border: 2px solid #2e7d32; border-radius: 8px; padding: 10px 12px; font-size: 15px; color: #0f172a; margin-bottom: 10px; }
-        [data-testid="stAudioInput"] { border: 3px solid #7e22ce !important; border-radius: 12px !important; background-color: #f3e8ff !important; padding: 6px !important; }
-        [data-testid="stAudioInput"] button { background-color: #7e22ce !important; color: #ffffff !important; }
+        .stApp { background: #f4f7fb; color: var(--vox-ink); }
+        [data-testid="stAppViewContainer"] .main .block-container {
+            max-width: 1600px; padding-top: 1.25rem; padding-bottom: 2rem;
+        }
+        .vox-topnav {
+            background: #fff; color: var(--vox-ink); padding: 14px 20px;
+            border: 1px solid var(--vox-border); border-left: 5px solid var(--vox-blue);
+            border-radius: 14px; margin-bottom: 18px; display: flex;
+            justify-content: space-between; align-items: center; gap: 16px;
+            box-shadow: 0 3px 12px rgba(27, 49, 75, .05);
+        }
+        .vox-brand { display: flex; align-items: center; gap: 12px; }
+        .vox-brand-mark {
+            display: grid; place-items: center; width: 42px; height: 42px;
+            border-radius: 12px; background: var(--vox-blue); color: #fff;
+            font-size: 18px; font-weight: 800;
+        }
+        .vox-topnav h1 { margin: 0; font-size: 23px; line-height: 1.2; font-weight: 750; color: var(--vox-ink); }
+        .vox-topnav p { margin: 3px 0 0; font-size: 13px; color: var(--vox-muted); }
+        .vox-header-meta { display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
+        .vox-header-id { font-size: 13px; color: var(--vox-muted); text-align: right; }
+        .vox-header-id strong { color: var(--vox-ink); }
+        .vox-badge-ready, .vox-badge-starting, .vox-app-status {
+            display: inline-block; padding: 5px 10px; border-radius: 999px;
+            font-size: 12px; font-weight: 650; line-height: 1.25;
+        }
+        .vox-badge-ready { background: #e7f5ef; color: #176345; }
+        .vox-badge-starting { background: #fff4df; color: #875616; }
+        .vox-app-status { background: #edf3fa; color: #38536f; }
+        .vox-app-status.submitted { background: #e7f5ef; color: #176345; }
+        .vox-app-status.failed { background: #fff0ef; color: #9c3934; }
+        .vox-section-title { color: var(--vox-ink); font-size: 1.08rem; font-weight: 700; margin: 0 0 .4rem; }
+        .vox-caption { color: var(--vox-muted); font-size: .88rem; }
+        .vox-chat-bubble {
+            border: 1px solid var(--vox-border); border-radius: 12px;
+            padding: 11px 13px; margin: 7px 0 12px; color: var(--vox-ink);
+            background: #f5f8fc; overflow-wrap: anywhere; line-height: 1.5;
+        }
+        .vox-chat-bubble.user { background: var(--vox-blue-soft); border-color: #d6e5f4; }
+        .vox-voice-callout {
+            background: #eff8f7; border: 1px solid #cce8e4; border-radius: 12px;
+            padding: 12px 14px; color: #155e59; margin-bottom: 10px;
+        }
+        .vox-status-dot { color: var(--vox-teal); font-weight: 800; }
+        [data-testid="stAudioInput"] {
+            border: 1px solid #bdd8e8 !important; border-radius: 12px !important;
+            background: #f1f7fb !important; padding: 10px !important;
+        }
+        [data-testid="stAudioInput"] button {
+            background: var(--vox-blue) !important; color: #fff !important;
+            min-width: 48px; min-height: 48px;
+        }
+        [data-testid="stImage"] img { width: 100%; height: auto; object-fit: contain; }
+        [data-testid="stProgress"] > div > div { background: var(--vox-teal); }
+        .stButton > button, [data-testid="stFormSubmitButton"] > button {
+            min-height: 42px; border-radius: 9px; font-weight: 600;
+            border: 1px solid #cbd8e5; color: var(--vox-blue); background: #fff;
+        }
+        .stButton > button:hover, [data-testid="stFormSubmitButton"] > button:hover {
+            border-color: var(--vox-blue); color: var(--vox-blue); background: var(--vox-blue-soft);
+        }
+        .stButton > button[kind="primary"], [data-testid="stFormSubmitButton"] > button[kind="primary"] {
+            border-color: var(--vox-blue); color: #fff; background: var(--vox-blue);
+        }
+        .stButton > button[kind="primary"]:hover, [data-testid="stFormSubmitButton"] > button[kind="primary"]:hover {
+            border-color: #10385f; color: #fff; background: #10385f;
+        }
+        div[data-testid="stVerticalBlockBorderWrapper"] {
+            border-color: var(--vox-border); border-radius: 14px; background: #fff;
+        }
+        @media (min-width: 761px) and (max-width: 1050px) {
+            [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
+            [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+                flex: 1 1 47% !important; min-width: 0;
+            }
+        }
+        @media (max-width: 760px) {
+            [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
+            [data-testid="stHorizontalBlock"] > [data-testid="column"] {
+                flex: 1 1 100% !important; min-width: 0;
+            }
+        }
+        @media (max-width: 760px) {
+            [data-testid="stAppViewContainer"] .main .block-container {
+                padding-left: 1rem; padding-right: 1rem; padding-top: .75rem;
+            }
+            .vox-topnav { align-items: flex-start; padding: 13px; flex-wrap: wrap; }
+            .vox-header-meta { align-items: flex-end; justify-content: flex-start; }
+            .vox-header-id { font-size: 11px; }
+            .vox-topnav h1 { font-size: 20px; }
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -276,7 +363,7 @@ def main() -> None:
     init_session_state()
     inject_custom_css()
 
-    backend_ready = check_backend_health()
+    backend_ready, browser_ready = check_backend_health()
     sites = get_portals(backend_ready)
     if st.session_state.language not in LANGUAGES:
         st.session_state.language = "English"
@@ -285,19 +372,24 @@ def main() -> None:
     cur_app_state = agent_state.get("application_state", "Started")
     cur_app_id = agent_state.get("application_id", "New Session")
 
-    badge_html = (
-        '<span class="vox-badge-ready">● Ready (LangGraph)</span>'
-        if backend_ready
-        else '<span class="vox-badge-starting">● Backend starting...</span>'
-    )
+    badge_class = "vox-badge-ready" if backend_ready else "vox-badge-starting"
+    badge_text = "● LangGraph connected" if backend_ready else "● Backend starting"
+    status_class = "submitted" if cur_app_state == "Submitted" else "failed" if cur_app_state == "Failed" else ""
     st.markdown(
         f"""
         <div class="vox-topnav">
-          <div>
-            <h1>VoxSeva</h1>
-            <p>LangChain + LangGraph Agentic Voice Assistant | {cur_app_id} | State: <strong>{cur_app_state}</strong></p>
+          <div class="vox-brand">
+            <div class="vox-brand-mark" aria-hidden="true">V</div>
+            <div>
+              <h1>VoxSeva</h1>
+              <p>Your AI-powered Citizen Service Assistant</p>
+            </div>
           </div>
-          <div>{badge_html}</div>
+          <div class="vox-header-meta">
+            <div class="vox-header-id">Application <strong>{html.escape(str(cur_app_id))}</strong><br>
+              Status <span class="vox-app-status {status_class}">{html.escape(str(cur_app_state))}</span></div>
+            <span class="{badge_class}">{badge_text}</span>
+          </div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -306,138 +398,181 @@ def main() -> None:
     if not GEMINI_API_KEY:
         st.info(f"ℹ️ {lang_cfg['key_notice']}")
 
-    left_col, center_col, right_col = st.columns([1.0, 1.8, 1.2], gap="medium")
+    left_col, center_col, right_col = st.columns([1.05, 2.0, 1.2], gap="medium")
 
     # LEFT PANEL
     with left_col:
-        st.markdown('<div class="vox-green-panel">', unsafe_allow_html=True)
-        selected_lang = st.selectbox(
-            lang_cfg["language_label"],
-            options=list(LANGUAGES.keys()),
-            index=list(LANGUAGES.keys()).index(st.session_state.language),
-        )
+        with st.container(border=True):
+            selected_lang = st.selectbox(
+                lang_cfg["language_label"],
+                options=list(LANGUAGES.keys()),
+                index=list(LANGUAGES.keys()).index(st.session_state.language),
+            )
         if selected_lang != st.session_state.language:
             st.session_state.language = selected_lang
             st.rerun()
 
-        st.markdown(f"### {lang_cfg['portals_heading']}")
-        for key, info in sites.items():
-            st.markdown(
-                f"""<div class="vox-portal-card"><strong>{info.get('name', key)}</strong><br/><small>{info.get('description', '')}</small></div>""",
-                unsafe_allow_html=True,
-            )
+        with st.container(border=True):
+            st.markdown(f'<div class="vox-section-title">🏛️ {lang_cfg["portals_heading"]}</div>', unsafe_allow_html=True)
+            if sites:
+                for key, info in sites.items():
+                    with st.container(border=True):
+                        st.markdown(f"**{info.get('name', key)}**")
+                        st.caption(info.get("category", "Citizen services"))
+                        st.caption(info.get("description", ""))
+            else:
+                st.caption("Government service portals will appear here when available.")
 
         schema = agent_state.get("detected_schema", [])
-        if schema:
-            total = len([f for f in schema if f.get("input_type") != "file"])
-            missing = len(agent_state.get("missing_fields", []))
-            done = max(0, total - missing)
-            st.markdown("**Application Progress**")
-            st.progress(done / total if total else 0.0, text=f"{done}/{total} fields completed")
+        required_fields = [
+            field for field in schema
+            if field.get("required") and field.get("input_type") != "file"
+        ]
+        if required_fields:
+            missing_keys = set(agent_state.get("missing_fields", []))
+            required_keys = {field.get("field_key") for field in required_fields}
+            total = len(required_fields)
+            done = max(0, total - len(required_keys.intersection(missing_keys)))
+            with st.container(border=True):
+                st.markdown('<div class="vox-section-title">Application Progress</div>', unsafe_allow_html=True)
+                st.progress(done / total if total else 0.0, text=f"{done} of {total} required fields complete")
+                st.caption(f"Current status: {cur_app_state}")
+        else:
+            with st.container(border=True):
+                st.markdown('<div class="vox-section-title">Application Progress</div>', unsafe_allow_html=True)
+                st.caption("Progress appears after you choose a service.")
 
-        if st.session_state.applications_history:
-            st.markdown("**Applications Dashboard**")
-            for rec in st.session_state.applications_history[:5]:
-                st.caption(f"• `{rec['application_id']}` — {rec['service']} (**{rec['state']}**) | Ref: `{rec['reference_number']}`")
-
-        paused_list = agent_state.get("paused_applications_summary", [])
-        if paused_list:
-            st.markdown("**Paused Applications**")
-            for p in paused_list:
-                st.caption(f"⏸ `{p['application_id']}` ({p['service']})")
-            if st.button("▶ Resume Paused Application", use_container_width=True):
-                send_turn_to_backend("resume my previous application", sites)
-                st.rerun()
-        st.markdown("</div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown('<div class="vox-section-title">My Applications</div>', unsafe_allow_html=True)
+            applications = st.session_state.applications_history[:5]
+            paused_list = agent_state.get("paused_applications_summary", [])
+            if not applications and not paused_list:
+                st.caption("Your saved and submitted applications will appear here.")
+            for rec in applications:
+                with st.container(border=True):
+                    st.markdown(f"**{rec['service']}**")
+                    st.caption(f"ID: {rec['application_id']} · Ref: {rec['reference_number']}")
+                    state_cls = "submitted" if rec["state"] == "Submitted" else "failed" if rec["state"] == "Failed" else ""
+                    st.markdown(
+                        f'<span class="vox-app-status {state_cls}">{html.escape(str(rec["state"]))}</span>',
+                        unsafe_allow_html=True,
+                    )
+            if paused_list:
+                st.markdown("**Paused applications**")
+                for paused in paused_list:
+                    st.caption(f"⏸ {paused['application_id']} · {paused['service']}")
+                if st.button("Resume paused application", use_container_width=True):
+                    send_turn_to_backend("resume my previous application", sites)
+                    st.rerun()
 
     # CENTER PANEL
     with center_col:
         disc = agent_state.get("service_discovery_result")
         if disc:
             with st.container(border=True):
-                st.markdown(f"### 🇮🇳 Discovered Official Service: {disc.get('official_portal_name', 'Official Portal')}")
-                st.write(
-                    f"**Department:** {disc.get('responsible_department')} | "
-                    f"**Level:** `{disc.get('government_level')}` | "
-                    f"**Status:** `{disc.get('verification_status')}`"
-                )
+                st.markdown("#### Service information")
+                st.markdown(f"### {disc.get('official_portal_name', 'Official Portal')}")
+                if disc.get("responsible_department"):
+                    st.write(f"**Department:** {disc['responsible_department']}")
+                if disc.get("government_level"):
+                    st.write(f"**Government level:** {disc['government_level']}")
+                if disc.get("verification_status"):
+                    st.caption(f"✓ {disc['verification_status']}")
                 if disc.get("verified_official_url"):
-                    st.markdown(f"🔗 **Verified Official URL:** [{disc['verified_official_url']}]({disc['verified_official_url']})")
+                    st.markdown(f"**Official portal:** [{disc['verified_official_url']}]({disc['verified_official_url']})")
                 if disc.get("official_helpline"):
-                    st.write(f"📞 **Verified Helpline:** `{disc['official_helpline']}`")
-                st.caption(disc.get("guidance", ""))
-        st.markdown(f'<div class="vox-yellow-box"><h3>{lang_cfg["yellow_box_title"]}</h3>', unsafe_allow_html=True)
-        if st.session_state.last_screenshot:
-            st.image(base64.b64decode(st.session_state.last_screenshot), use_container_width=True)
-            if st.session_state.used_fallback:
-                st.caption("⚠️ External portal unreachable — using local simulated portal.")
-        else:
-            st.info(lang_cfg["yellow_box_empty"])
-        st.markdown("</div>", unsafe_allow_html=True)
+                    st.write(f"**Helpline:** {disc['official_helpline']}")
+                if disc.get("guidance"):
+                    st.caption(disc["guidance"])
 
-        # Voice Controls
-        vc1, vc2, vc3, vc4, vc5 = st.columns(5)
-        if vc1.button("⏹ Stop Speaking", use_container_width=True):
-            st.session_state.audio_bytes = None
-            st.rerun()
-        if vc2.button("🔁 Repeat", use_container_width=True):
-            send_turn_to_backend("repeat", sites)
-            st.rerun()
-        if vc3.button("🐢 Slow", use_container_width=True):
-            st.session_state.speak_slowly = not st.session_state.speak_slowly
-            st.rerun()
-        if vc4.button("⬅ Go Back", use_container_width=True):
-            send_turn_to_backend("go back", sites)
-            st.rerun()
-        if vc5.button("❓ Help", use_container_width=True):
-            send_turn_to_backend("help", sites)
-            st.rerun()
+        with st.container(border=True):
+            st.markdown('<div class="vox-section-title">🎙️ Voice Assistant</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="vox-voice-callout"><span class="vox-status-dot">●</span> '
+                "Voice input ready · English and Hindi/Hinglish supported</div>",
+                unsafe_allow_html=True,
+            )
+            audio_val = st.audio_input(lang_cfg["mic_label"])
+            if audio_val is not None:
+                raw_audio = audio_val.getvalue()
+                audio_hash = hashlib.sha256(raw_audio).hexdigest()
+                if audio_hash != st.session_state.last_audio_hash:
+                    st.session_state.last_audio_hash = audio_hash
+                    st.session_state.audio_bytes = None
+                    with st.spinner("Transcribing your request..."):
+                        transcript_text, err = transcribe_audio_bytes(raw_audio, lang_cfg)
+                    if transcript_text:
+                        st.session_state.stt_error = None
+                        send_turn_to_backend(transcript_text, sites)
+                        st.rerun()
+                    else:
+                        st.session_state.stt_error = err or "Empty transcript"
 
-        st.session_state.live_captions = st.toggle("Live Captions", value=st.session_state.live_captions)
+            if st.session_state.stt_error:
+                st.warning(f"{lang_cfg['stt_unavailable']} ({st.session_state.stt_error})")
 
-        # Purple Mic
-        audio_val = st.audio_input(lang_cfg["mic_label"])
-        if audio_val is not None:
-            raw_audio = audio_val.getvalue()
-            audio_hash = hashlib.sha256(raw_audio).hexdigest()
-            if audio_hash != st.session_state.last_audio_hash:
-                st.session_state.last_audio_hash = audio_hash
+            with st.form("vox_chat_form", clear_on_submit=True):
+                typed_text = st.text_input(lang_cfg["chat_label"], placeholder=lang_cfg["chat_placeholder"])
+                c1, c2 = st.columns([3, 1])
+                sent = c1.form_submit_button(lang_cfg["send_btn"], type="primary", use_container_width=True)
+                reset = c2.form_submit_button(lang_cfg["reset_btn"], use_container_width=True)
+
+            if sent and typed_text.strip():
+                send_turn_to_backend(typed_text.strip(), sites)
+                st.rerun()
+
+            if reset:
+                try:
+                    requests.post(f"{BACKEND_URL}/reset", params={"session_id": st.session_state.session_id}, timeout=3)
+                except Exception:
+                    pass
+                st.session_state.session_id = f"sess-{uuid.uuid4().hex[:10]}"
+                st.session_state.agent_state = None
+                st.session_state.last_screenshot = None
+                st.session_state.transcript = ""
+                st.session_state.reply_text = ""
                 st.session_state.audio_bytes = None
-                with st.spinner("Transcribing..."):
-                    transcript_text, err = transcribe_audio_bytes(raw_audio, lang_cfg)
-                if transcript_text:
-                    st.session_state.stt_error = None
-                    send_turn_to_backend(transcript_text, sites)
-                    st.rerun()
-                else:
-                    st.session_state.stt_error = err or "Empty transcript"
+                st.rerun()
 
-        if st.session_state.stt_error:
-            st.warning(f"{lang_cfg['stt_unavailable']} ({st.session_state.stt_error})")
+            control1, control2, control3 = st.columns(3)
+            if control1.button("⏹ Stop speaking", use_container_width=True):
+                st.session_state.audio_bytes = None
+                st.rerun()
+            if control2.button("🔁 Repeat", use_container_width=True):
+                send_turn_to_backend("repeat", sites)
+                st.rerun()
+            slow_label = "🐢 Normal speed" if st.session_state.speak_slowly else "🐢 Slow speech"
+            if control3.button(slow_label, use_container_width=True):
+                st.session_state.speak_slowly = not st.session_state.speak_slowly
+                st.rerun()
+            control4, control5 = st.columns(2)
+            if control4.button("← Go back", use_container_width=True):
+                send_turn_to_backend("go back", sites)
+                st.rerun()
+            if control5.button("Help", use_container_width=True):
+                send_turn_to_backend("help", sites)
+                st.rerun()
 
-        # Text Input
-        with st.form("vox_chat_form", clear_on_submit=True):
-            typed_text = st.text_input(lang_cfg["chat_label"], placeholder=lang_cfg["chat_placeholder"])
-            c1, c2 = st.columns([3, 1])
-            sent = c1.form_submit_button(lang_cfg["send_btn"], use_container_width=True)
-            reset = c2.form_submit_button(lang_cfg["reset_btn"], use_container_width=True)
-
-        if sent and typed_text.strip():
-            send_turn_to_backend(typed_text.strip(), sites)
-            st.rerun()
-
-        if reset:
-            try:
-                requests.post(f"{BACKEND_URL}/reset", params={"session_id": st.session_state.session_id}, timeout=3)
-            except Exception:
-                pass
-            st.session_state.session_id = f"sess-{uuid.uuid4().hex[:10]}"
-            st.session_state.agent_state = None
-            st.session_state.last_screenshot = None
-            st.session_state.transcript = ""
-            st.session_state.reply_text = ""
-            st.session_state.audio_bytes = None
-            st.rerun()
+        with st.container(border=True):
+            st.markdown(f'<div class="vox-section-title">🖥️ {lang_cfg["yellow_box_title"]}</div>', unsafe_allow_html=True)
+            if st.session_state.used_fallback:
+                browser_status, browser_class = "Offline mock portal", "vox-badge-starting"
+            elif browser_ready and st.session_state.last_screenshot:
+                browser_status, browser_class = "Browser active", "vox-badge-ready"
+            elif browser_ready:
+                browser_status, browser_class = "Browser ready", "vox-badge-ready"
+            else:
+                browser_status, browser_class = "Waiting for a browser session", "vox-badge-starting"
+            st.markdown(
+                f'<span class="{browser_class}">● {browser_status}</span>',
+                unsafe_allow_html=True,
+            )
+            if st.session_state.last_screenshot:
+                st.image(base64.b64decode(st.session_state.last_screenshot), use_container_width=True)
+                if st.session_state.used_fallback:
+                    st.caption("The live form is being handled by the offline demo fallback.")
+            else:
+                st.caption(lang_cfg["yellow_box_empty"])
 
         # Dynamic Backend-Driven Controls
         pending_type = agent_state.get("pending_input_type", "text")
@@ -595,31 +730,49 @@ def main() -> None:
 
     # RIGHT PANEL
     with right_col:
-        st.markdown('<div class="vox-green-panel">', unsafe_allow_html=True)
-        st.markdown(f"<h3>{lang_cfg['transcript_heading']}</h3>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown(f'<div class="vox-section-title">💬 {lang_cfg["transcript_heading"]}</div>', unsafe_allow_html=True)
+            st.session_state.live_captions = st.toggle(
+                "Show live captions",
+                value=st.session_state.live_captions,
+            )
+            st.markdown(f"**{lang_cfg['heard_label']}**")
+            if st.session_state.live_captions and st.session_state.transcript:
+                st.markdown(
+                    f'<div class="vox-chat-bubble user">{html.escape(st.session_state.transcript)}</div>',
+                    unsafe_allow_html=True,
+                )
+            elif st.session_state.live_captions:
+                st.caption("Your recognized speech will appear here.")
 
-        if st.session_state.live_captions:
-            st.markdown(f"**{lang_cfg['heard_label']}:**")
-            st.markdown(f'<div class="vox-transcript-box">{st.session_state.transcript or "—"}</div>', unsafe_allow_html=True)
+            st.markdown(f"**{lang_cfg['reply_label']}**")
+            if st.session_state.reply_text:
+                st.markdown(
+                    f'<div class="vox-chat-bubble">{html.escape(st.session_state.reply_text)}</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.caption("Your assistant's response will appear here.")
+            if st.session_state.reply_source:
+                st.caption(f"Response source: {st.session_state.reply_source}")
 
-        st.markdown(f"**{lang_cfg['reply_label']}:**")
-        st.markdown(f'<div class="vox-transcript-box">{st.session_state.reply_text or "—"}</div>', unsafe_allow_html=True)
-        if st.session_state.reply_source:
-            st.caption(f"Engine: {st.session_state.reply_source}")
+            if st.session_state.audio_bytes:
+                st.caption("Assistant voice response")
+                st.audio(st.session_state.audio_bytes, format="audio/mp3", autoplay=True)
 
-        if st.session_state.audio_bytes:
-            st.audio(st.session_state.audio_bytes, format="audio/mp3", autoplay=True)
-
-        st.markdown(f"### {lang_cfg['hints_heading']}")
-        st.markdown(
-            """
-            - **Start:** `I want to apply for an old-age pension`
-            - **Question:** `Who is eligible for old age pension?`
-            - **Correction:** `Wait, my age is actually 65`
-            - **Confirm:** `Yes, submit`
-            """
-        )
-        st.markdown("</div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown(f'<div class="vox-section-title">💡 {lang_cfg["hints_heading"]}</div>', unsafe_allow_html=True)
+            suggestions = [
+                "Apply for an old-age pension",
+                "How do I report a broken streetlight?",
+                "Change my answer",
+                "Yes, submit",
+            ]
+            for suggestion in suggestions:
+                st.markdown(
+                    f'<div class="vox-chat-bubble">{html.escape(suggestion)}</div>',
+                    unsafe_allow_html=True,
+                )
 
 
 if __name__ == "__main__":

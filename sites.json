@@ -1,6 +1,7 @@
 {
   "pension_portal": {
     "name": "Old Age Pension (DemoQA)",
+    "category": "Pension and social welfare",
     "url": "/mock/pension_portal",
     "official_url": "https://nsap.nic.in/",
     "keywords": ["pension", "old age", "vriddha", "पेंशन", "वृद्धावस्था", "pension chahiye"],
@@ -10,6 +11,7 @@
   },
   "grievance_portal": {
     "name": "Civic Grievance (DemoQA Text Box)",
+    "category": "Civic services and grievances",
     "url": "/mock/grievance_portal",
     "official_url": "https://pgportal.gov.in/",
     "keywords": ["complaint", "grievance", "streetlight", "garbage", "शिकायत"],

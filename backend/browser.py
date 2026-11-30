@@ -182,11 +182,10 @@ def render_mock_form_html(site_key: str, site: dict[str, Any]) -> str:
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>{site_name} - Offline Simulated Portal</title>
+  <title>{site_name}</title>
   <style>
     body {{ font-family: Arial, sans-serif; background: #f4f6f9; margin: 0; padding: 24px; color: #111827; }}
     .card {{ max-width: 720px; margin: 0 auto; background: #ffffff; border: 2px solid #1d4ed8; border-radius: 12px; padding: 24px; }}
-    .badge {{ display: inline-block; background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: bold; margin-bottom: 10px; }}
     h1 {{ margin: 0 0 10px 0; color: #1e3a8a; font-size: 24px; }}
     .field-group {{ margin-bottom: 14px; }}
     label {{ display: block; font-weight: bold; margin-bottom: 5px; font-size: 14px; }}
@@ -198,7 +197,6 @@ def render_mock_form_html(site_key: str, site: dict[str, Any]) -> str:
 </head>
 <body>
   <div class="card">
-    <div class="badge">VoxSeva Local Simulated Portal</div>
     <h1>{site_name}</h1>
     <form id="voxMockForm" onsubmit="return false;">
       {"".join(inputs_html)}
