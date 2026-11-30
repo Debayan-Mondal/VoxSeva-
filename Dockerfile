@@ -10,15 +10,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# 1. Install minimal utilities and Playwright runtime dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends curl libatomic1 \
+    # 1. Install minimal utilities, TLS certificates, and Playwright runtime dependencies
+    RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates libatomic1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Install Python dependencies with extended timeout/retries and binary preference
+# 2. Install Python dependencies using uv (avoids Python _ssl.c SSLEOFError in Codespaces), with pip fallback
 COPY requirements.txt .
-RUN pip install --no-cache-dir --prefer-binary --timeout 120 --retries 10 -r requirements.txt \
-    && rm -rf /root/.cache /tmp/* /var/tmp/*
+RUN (curl -LsSf https://astral.sh/uv/install.sh | sh && /root/.local/bin/uv pip install --system --no-cache -r requirements.txt) \
+    || pip install --no-cache-dir --prefer-binary --trusted-host pypi.org --trusted-host files.pythonhosted.org --timeout 120 --retries 10 -r requirements.txt \
+    && rm -rf /root/.cache /root/.local/share/uv /tmp/* /var/tmp/*
 
 # 3. Install Chromium only and its required OS dependencies, then clean apt caches
 RUN playwright install --with-deps chromium \
