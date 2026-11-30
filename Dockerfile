@@ -5,6 +5,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DEFAULT_TIMEOUT=120 \
     PIP_RETRIES=10 \
+    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
+    UV_SYSTEM_CERTS=1 \
+    UV_HTTP_TIMEOUT=120 \
+    UV_HTTP_RETRIES=10 \
+    UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     STREAMLIT_SERVER_MAX_UPLOAD_SIZE=10
 
@@ -15,7 +20,7 @@ WORKDIR /app
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Install Python dependencies using uv (avoids Python _ssl.c SSLEOFError in Codespaces), with pip fallback
+# 2. Install Python dependencies from the reachable PyPI mirror using uv, with pip fallback
 COPY requirements.txt .
 RUN (curl -LsSf https://astral.sh/uv/install.sh | sh && /root/.local/bin/uv pip install --system --no-cache -r requirements.txt) \
     || pip install --no-cache-dir --prefer-binary --trusted-host pypi.org --trusted-host files.pythonhosted.org --timeout 120 --retries 10 -r requirements.txt \
