@@ -35,7 +35,7 @@ LANGUAGES: dict[str, dict[str, Any]] = {
         "language_label": "Choose Language",
         "yellow_box_title": "Live Agentic Browser View (Yellow Box)",
         "yellow_box_empty": "Speak or type a request below. VoxSeva's LangGraph agent will inspect the portal, analyse fields, and guide you step-by-step.",
-        "mic_label": "Push-to-Talk (Speak in English / हिन्दी / বাংলা)",
+        "mic_label": "Push-to-Talk (Speak in English or हिन्दी / Hinglish)",
         "chat_label": "Type your message",
         "chat_placeholder": "e.g. I want to apply for an old-age pension",
         "send_btn": "Send",
@@ -55,7 +55,7 @@ LANGUAGES: dict[str, dict[str, Any]] = {
         "language_label": "भाषा चुनें",
         "yellow_box_title": "लाइव एजेंटिक ब्राउज़र दृश्य (येलो बॉक्स)",
         "yellow_box_empty": "बोलकर या लिखकर बताएं कि आपको कौन सी सेवा चाहिए। VoxSeva पोर्टल का फ़ॉर्म स्वतः जांचेगा और मदद करेगा।",
-        "mic_label": "पुश-टू-टॉक (हिन्दी / বাংলা / English में बोलें)",
+        "mic_label": "पुश-टू-टॉक (हिन्दी / Hinglish या English में बोलें)",
         "chat_label": "अपना संदेश लिखें",
         "chat_placeholder": "जैसे: मुझे वृद्धावस्था पेंशन के लिए आवेदन करना है",
         "send_btn": "भेजें",
@@ -66,26 +66,6 @@ LANGUAGES: dict[str, dict[str, Any]] = {
         "hints_heading": "उदाहरण",
         "key_notice": "GEMINI_API_KEY सेट नहीं है — लोकल एजेंट और नॉलेज बेस सक्रिय है।",
         "stt_unavailable": "वॉइस STT उपलब्ध नहीं है — टेक्स्ट इनपुट सक्रिय है।",
-    },
-    "বাংলা": {
-        "code": "bn",
-        "edge_voice": "bn-IN-TanishaaNeural",
-        "gtts_lang": "bn",
-        "portals_heading": "সংযুক্ত পোর্টালসমূহ",
-        "language_label": "ভাষা নির্বাচন করুন",
-        "yellow_box_title": "লাইভ এজেন্টিক ব্রাউজার ভিউ (ইয়েলো বক্স)",
-        "yellow_box_empty": "আপনার কোন পরিষেবা প্রয়োজন তা বলুন বা লিখুন। VoxSeva পোর্টালের ফর্ম পরীক্ষা করে সাহায্য করবে।",
-        "mic_label": "পুশ-টু-টক (বাংলা / हिन्दी / English-এ বলুন)",
-        "chat_label": "আপনার বার্তা লিখুন",
-        "chat_placeholder": "যেমন: আমি বার্ধক্য ভাতার জন্য আবেদন করতে চাই",
-        "send_btn": "পাঠান",
-        "reset_btn": "নতুন আবেদন",
-        "transcript_heading": "লাইভ ক্যাপশন ও এজেন্ট",
-        "heard_label": "লাইভ ক্যাপশন (আপনি)",
-        "reply_label": "VoxSeva এজেন্ট",
-        "hints_heading": "উদাহরণ",
-        "key_notice": "GEMINI_API_KEY সেট করা নেই — লোকাল এজেন্ট এবং নলেজ বেস সক্রিয় আছে।",
-        "stt_unavailable": "ভয়েস STT উপলব্ধ নয় — টেক্সট ইনপুট সক্রিয় আছে।",
     },
 }
 
@@ -120,6 +100,7 @@ def get_portals(backend_ready: bool) -> dict[str, Any]:
 
 
 def transcribe_audio_bytes(audio_bytes: bytes, lang_cfg: dict[str, Any]) -> tuple[str | None, str | None]:
+    """In-memory STT supporting English and Hindi (hi-IN) with low-confidence rejection."""
     if len(audio_bytes) > MAX_AUDIO_BYTES:
         return None, "Audio clip exceeds 10 MB limit"
     try:
@@ -128,9 +109,18 @@ def transcribe_audio_bytes(audio_bytes: bytes, lang_cfg: dict[str, Any]) -> tupl
         recognizer = sr.Recognizer()
         with sr.AudioFile(io.BytesIO(audio_bytes)) as source:
             audio_data = recognizer.record(source)
-        locale_map = {"en": "en-IN", "hi": "hi-IN", "bn": "bn-IN"}
-        text = str(recognizer.recognize_google(audio_data, language=locale_map.get(lang_cfg["code"], "en-IN"))).strip()
-        return (text if text else None), None
+        locale = "hi-IN" if lang_cfg["code"] == "hi" else "en-IN"
+        raw_res = recognizer.recognize_google(audio_data, language=locale, show_all=True)
+        if isinstance(raw_res, dict) and raw_res.get("alternative"):
+            best = raw_res["alternative"][0]
+            conf = best.get("confidence")
+            if conf is not None and float(conf) < 0.45:
+                return None, "Low speech recognition confidence — please repeat clearly or type."
+            text = str(best.get("transcript", "")).strip()
+            return (text if text else None), None
+        if isinstance(raw_res, str) and raw_res.strip():
+            return raw_res.strip(), None
+        return None, "Could not recognize speech clearly — please repeat."
     except Exception as exc:
         return None, str(exc)
 
@@ -200,8 +190,6 @@ def _apply_agent_response(data: dict[str, Any], sites: dict[str, Any]) -> None:
     speech_txt = data.get("speech_text") or msg
     if re.search(r"[\u0900-\u097F]", speech_txt):
         lang_cfg = LANGUAGES["हिन्दी"]
-    elif re.search(r"[\u0980-\u09FF]", speech_txt):
-        lang_cfg = LANGUAGES["বাংলা"]
     st.session_state.reply_text = msg
     st.session_state.reply_source = data.get("reply_source", "")
     if data.get("latest_screenshot"):
@@ -281,6 +269,8 @@ def main() -> None:
 
     backend_ready = check_backend_health()
     sites = get_portals(backend_ready)
+    if st.session_state.language not in LANGUAGES:
+        st.session_state.language = "English"
     lang_cfg = LANGUAGES[st.session_state.language]
     agent_state = st.session_state.agent_state or {}
     cur_app_state = agent_state.get("application_state", "Started")
@@ -340,10 +330,33 @@ def main() -> None:
             st.markdown("**Applications Dashboard**")
             for rec in st.session_state.applications_history[:5]:
                 st.caption(f"• `{rec['application_id']}` — {rec['service']} (**{rec['state']}**) | Ref: `{rec['reference_number']}`")
+
+        paused_list = agent_state.get("paused_applications_summary", [])
+        if paused_list:
+            st.markdown("**Paused Applications**")
+            for p in paused_list:
+                st.caption(f"⏸ `{p['application_id']}` ({p['service']})")
+            if st.button("▶ Resume Paused Application", use_container_width=True):
+                send_turn_to_backend("resume my previous application", sites)
+                st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
 
     # CENTER PANEL
     with center_col:
+        disc = agent_state.get("service_discovery_result")
+        if disc:
+            with st.container(border=True):
+                st.markdown(f"### 🇮🇳 Discovered Official Service: {disc.get('official_portal_name', 'Official Portal')}")
+                st.write(
+                    f"**Department:** {disc.get('responsible_department')} | "
+                    f"**Level:** `{disc.get('government_level')}` | "
+                    f"**Status:** `{disc.get('verification_status')}`"
+                )
+                if disc.get("verified_official_url"):
+                    st.markdown(f"🔗 **Verified Official URL:** [{disc['verified_official_url']}]({disc['verified_official_url']})")
+                if disc.get("official_helpline"):
+                    st.write(f"📞 **Verified Helpline:** `{disc['official_helpline']}`")
+                st.caption(disc.get("guidance", ""))
         st.markdown(f'<div class="vox-yellow-box"><h3>{lang_cfg["yellow_box_title"]}</h3>', unsafe_allow_html=True)
         if st.session_state.last_screenshot:
             st.image(base64.b64decode(st.session_state.last_screenshot), use_container_width=True)

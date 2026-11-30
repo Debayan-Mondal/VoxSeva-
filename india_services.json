@@ -1,0 +1,331 @@
+{
+  "national_portals": {
+    "india_gov": {
+      "name": "National Government Services Portal (India.gov.in)",
+      "url": "https://services.india.gov.in/",
+      "level": "Central",
+      "description": "Central directory of Indian central and state government citizen services."
+    },
+    "cpgrams": {
+      "name": "CPGRAMS (Centralized Public Grievance Redress and Monitoring System)",
+      "url": "https://pgportal.gov.in/",
+      "level": "Central",
+      "description": "Official central portal for public grievances across central ministries and state departments."
+    },
+    "umang": {
+      "name": "UMANG (Unified Mobile Application for New-age Governance)",
+      "url": "https://web.umang.gov.in/",
+      "level": "Central",
+      "description": "Unified access to central, state, and municipal citizen services."
+    },
+    "mygov": {
+      "name": "MyGov India",
+      "url": "https://www.mygov.in/",
+      "level": "Central",
+      "description": "Citizen engagement platform of the Government of India."
+    }
+  },
+  "state_portals": {
+    "west bengal": {
+      "general_portal": {
+        "name": "Banglar Uchchashiksha / Egiye Bangla Citizen Services",
+        "url": "https://wb.gov.in/",
+        "grievance_url": "https://wb.gov.in/",
+        "municipal_examples": {
+          "kolkata": {
+            "name": "Kolkata Municipal Corporation (KMC)",
+            "url": "https://www.kmcgov.in/"
+          },
+          "howrah": {
+            "name": "Howrah Municipal Corporation (HMC)",
+            "url": "https://www.myhmc.in/"
+          }
+        }
+      }
+    },
+    "maharashtra": {
+      "general_portal": {
+        "name": "Aaple Sarkar (Government of Maharashtra)",
+        "url": "https://aaplesarkar.mahaonline.gov.in/",
+        "grievance_url": "https://grievances.maharashtra.gov.in/"
+      }
+    },
+    "delhi": {
+      "general_portal": {
+        "name": "e-District Delhi",
+        "url": "https://edistrict.delhigovt.nic.in/",
+        "grievance_url": "https://pgms.delhi.gov.in/",
+        "municipal_examples": {
+          "delhi": {
+            "name": "Municipal Corporation of Delhi (MCD)",
+            "url": "https://mcdonline.nic.in/"
+          }
+        }
+      }
+    },
+    "uttar pradesh": {
+      "general_portal": {
+        "name": "e-District Uttar Pradesh",
+        "url": "https://edistrict.up.gov.in/",
+        "grievance_url": "https://jansunwai.up.nic.in/"
+      }
+    },
+    "karnataka": {
+      "general_portal": {
+        "name": "Seva Sindhu Karnataka",
+        "url": "https://sevasindhu.karnataka.gov.in/",
+        "grievance_url": "https://ipgrs.karnataka.gov.in/"
+      }
+    },
+    "tamil nadu": {
+      "general_portal": {
+        "name": "TNeGA e-Sevai Tamil Nadu",
+        "url": "https://www.tnesevai.tn.gov.in/",
+        "grievance_url": "https://cmhelpline.tnega.org/"
+      }
+    },
+    "gujarat": {
+      "general_portal": {
+        "name": "Digital Gujarat",
+        "url": "https://www.digitalgujarat.gov.in/",
+        "grievance_url": "https://swagat.gujarat.gov.in/"
+      }
+    },
+    "rajasthan": {
+      "general_portal": {
+        "name": "e-Mitra Rajasthan",
+        "url": "https://emitra.rajasthan.gov.in/",
+        "grievance_url": "https://sampark.rajasthan.gov.in/"
+      }
+    },
+    "bihar": {
+      "general_portal": {
+        "name": "ServicePlus RTPS Bihar",
+        "url": "https://serviceonline.bihar.gov.in/",
+        "grievance_url": "https://lokshikayat.bihar.gov.in/"
+      }
+    },
+    "kerala": {
+      "general_portal": {
+        "name": "e-District Kerala",
+        "url": "https://edistrict.kerala.gov.in/",
+        "grievance_url": "https://cmo.kerala.gov.in/"
+      }
+    }
+  },
+  "categories": {
+    "social_welfare": [
+      {
+        "id": "old_age_pension",
+        "name": "Old Age Pension (IGNOAPS / State Pension)",
+        "keywords": ["old age pension", "senior citizen pension", "vriddha", "वृद्धावस्था पेंशन", "पेंशन"],
+        "department": "Ministry of Rural Development / State Social Welfare Department",
+        "level": "State / Central",
+        "national_url": "https://nsap.nic.in/",
+        "helpline": null,
+        "location_required": true,
+        "direct_portal_key": "pension_portal"
+      },
+      {
+        "id": "widow_disability_pension",
+        "name": "Widow / Disability Pension",
+        "keywords": ["widow pension", "disability pension", "divyang", "विधवा पेंशन", "दिव्यांग पेंशन"],
+        "department": "State Social Welfare Department / NSAP",
+        "level": "State / Central",
+        "national_url": "https://nsap.nic.in/",
+        "helpline": null,
+        "location_required": true
+      },
+      {
+        "id": "scholarship",
+        "name": "National & State Scholarship Schemes",
+        "keywords": ["scholarship", "student aid", "छात्रवृत्ति"],
+        "department": "National Scholarship Portal (NSP)",
+        "level": "Central / State",
+        "national_url": "https://scholarships.gov.in/",
+        "helpline": null,
+        "location_required": true
+      },
+      {
+        "id": "ration_card_pds",
+        "name": "Ration Card & Public Distribution System (PDS)",
+        "keywords": ["ration card", "pds", "nfsa", "राशन कार्ड"],
+        "department": "Department of Food and Public Distribution / State Food & Civil Supplies",
+        "level": "State / Central",
+        "national_url": "https://nfsa.gov.in/",
+        "helpline": "1967",
+        "location_required": true
+      },
+      {
+        "id": "housing_pmay",
+        "name": "Pradhan Mantri Awas Yojana (PMAY Housing)",
+        "keywords": ["housing", "awas", "pmay", "आवास योजना", "घर"],
+        "department": "Ministry of Housing and Urban Affairs / Rural Development",
+        "level": "Central / State",
+        "national_url": "https://pmaymis.gov.in/",
+        "helpline": null,
+        "location_required": true
+      },
+      {
+        "id": "mgnrega",
+        "name": "MGNREGA Rural Employment Services",
+        "keywords": ["mgnrega", "nrega", "job card", "मनरेगा", "जॉब कार्ड"],
+        "department": "Ministry of Rural Development",
+        "level": "Central / State",
+        "national_url": "https://nrega.nic.in/",
+        "helpline": null,
+        "location_required": true
+      }
+    ],
+    "civic_complaints": [
+      {
+        "id": "waterlogging_drainage",
+        "name": "Waterlogging, Drainage & Sewage Complaints",
+        "keywords": ["waterlogging", "water logging", "flooding", "drainage", "sewage", "sewer", "जलभराव", "नाली", "सीवर"],
+        "department": "Local Municipal Corporation / Urban Local Body (Drainage & Sewerage)",
+        "level": "Municipal / State",
+        "national_url": "https://pgportal.gov.in/",
+        "helpline": null,
+        "location_required": true
+      },
+      {
+        "id": "water_supply",
+        "name": "Drinking Water Supply & Pipeline Complaints",
+        "keywords": ["water supply", "drinking water", "tap water", "no water", "पानी की समस्या", "पेयजल"],
+        "department": "Municipal Water Works / State Public Health Engineering Department (PHED)",
+        "level": "Municipal / State",
+        "national_url": "https://pgportal.gov.in/",
+        "helpline": null,
+        "location_required": true
+      },
+      {
+        "id": "garbage_sanitation",
+        "name": "Garbage Collection, Illegal Dumping & Public Sanitation",
+        "keywords": ["garbage", "trash", "waste", "dumping", "sanitation", "cleaning", "कचरा", "सफाई"],
+        "department": "Local Municipal Corporation (Solid Waste Management)",
+        "level": "Municipal / State",
+        "national_url": "https://pgportal.gov.in/",
+        "helpline": null,
+        "location_required": true,
+        "direct_portal_key": "grievance_portal"
+      },
+      {
+        "id": "roads_streetlights",
+        "name": "Road Damage, Potholes & Streetlight Complaints",
+        "keywords": ["pothole", "road damage", "broken road", "streetlight", "street light", "सड़क", "स्ट्रीटलाइट"],
+        "department": "Local Municipal Corporation / State Public Works Department (PWD)",
+        "level": "Municipal / State",
+        "national_url": "https://pgportal.gov.in/",
+        "helpline": null,
+        "location_required": true,
+        "direct_portal_key": "grievance_portal"
+      }
+    ],
+    "public_utilities": [
+      {
+        "id": "lpg_gas",
+        "name": "LPG Booking, Subsidy & Gas Leakage Complaints",
+        "keywords": ["lpg", "gas cylinder", "cooking gas", "gas leak", "रसोई गैस", "सिलेंडर"],
+        "department": "Ministry of Petroleum & Natural Gas / Oil Marketing Companies",
+        "level": "Central",
+        "national_url": "https://www.mylpg.in/",
+        "helpline": "1906 (LPG Leakage Emergency)",
+        "location_required": false
+      },
+      {
+        "id": "electricity",
+        "name": "Electricity Supply, Billing & Outage Complaints",
+        "keywords": ["electricity", "power cut", "power outage", "electric", "meter", "बिजली"],
+        "department": "State Electricity Distribution Company (DISCOM) / Ministry of Power",
+        "level": "State / Municipal",
+        "national_url": "https://pgportal.gov.in/",
+        "helpline": "1912",
+        "location_required": true
+      },
+      {
+        "id": "telecom_broadband",
+        "name": "Telecom & Broadband Grievances",
+        "keywords": ["broadband", "telecom", "network", "bsnl", "internet complaint"],
+        "department": "Department of Telecommunications (DoT) / CPGRAMS",
+        "level": "Central",
+        "national_url": "https://pgportal.gov.in/",
+        "helpline": null,
+        "location_required": false
+      }
+    ],
+    "documents_certificates": [
+      {
+        "id": "birth_death_certificate",
+        "name": "Birth & Death Certificate Services",
+        "keywords": ["birth certificate", "death certificate", "जन्म प्रमाण पत्र", "मृत्यु प्रमाण पत्र"],
+        "department": "Municipal Corporation / State e-District / CRS",
+        "level": "State / Municipal",
+        "national_url": "https://crsorgi.gov.in/",
+        "helpline": null,
+        "location_required": true
+      },
+      {
+        "id": "caste_income_domicile",
+        "name": "Caste, Income, Residence & Domicile Certificates",
+        "keywords": ["caste certificate", "income certificate", "domicile", "residence certificate", "जाति प्रमाण पत्र", "आय प्रमाण पत्र", "निवास प्रमाण पत्र"],
+        "department": "State Revenue / e-District Portal",
+        "level": "State",
+        "national_url": "https://services.india.gov.in/",
+        "helpline": null,
+        "location_required": true
+      },
+      {
+        "id": "voter_services",
+        "name": "Voter ID Registration & Correction",
+        "keywords": ["voter", "voter id", "epic", "election", "मतदाता"],
+        "department": "Election Commission of India (ECI)",
+        "level": "Central",
+        "national_url": "https://voters.eci.gov.in/",
+        "helpline": "1950",
+        "location_required": false
+      },
+      {
+        "id": "passport",
+        "name": "Passport Seva Services",
+        "keywords": ["passport", "पासपोर्ट"],
+        "department": "Ministry of External Affairs (Passport Seva)",
+        "level": "Central",
+        "national_url": "https://www.passportindia.gov.in/",
+        "helpline": "1800-258-1800",
+        "location_required": false
+      },
+      {
+        "id": "land_records",
+        "name": "Land Records (Bhulekh / RoR)",
+        "keywords": ["land record", "bhulekh", "khata", "property record", "भूलेख", "जमीन"],
+        "department": "State Revenue & Land Reforms Department",
+        "level": "State",
+        "national_url": "https://services.india.gov.in/",
+        "helpline": null,
+        "location_required": true
+      }
+    ],
+    "transport_public_services": [
+      {
+        "id": "driving_licence_vehicle",
+        "name": "Driving Licence & Vehicle Registration (Parivahan)",
+        "keywords": ["driving licence", "driving license", "dl", "vehicle registration", "rc", "parivahan", "ड्राइविंग लाइसेंस", "वाहन"],
+        "department": "Ministry of Road Transport & Highways / State RTO",
+        "level": "Central / State",
+        "national_url": "https://parivahan.gov.in/",
+        "helpline": null,
+        "location_required": true
+      },
+      {
+        "id": "traffic_public_transport",
+        "name": "Traffic & Public Transport Complaints",
+        "keywords": ["traffic", "bus", "public transport", "challan", "ट्रैफिक", "बस"],
+        "department": "State Transport Department / Traffic Police",
+        "level": "State / Municipal",
+        "national_url": "https://pgportal.gov.in/",
+        "helpline": null,
+        "location_required": true
+      }
+    ]
+  }
+}

@@ -53,6 +53,14 @@ def _to_turn_response(session_id: str, state: dict[str, Any]) -> AgentTurnRespon
     pref_lang = state.get("preferred_language") or state.get("language") or "English"
     msg = state.get("assistant_message", "")
     speech_txt = state.get("speech_text") or (format_speech_text(msg, pref_lang) if msg else "")
+    paused_summary = [
+        {
+            "application_id": pid,
+            "service": str(pdata.get("selected_service", "")),
+            "state": str(pdata.get("application_state", "Paused")),
+        }
+        for pid, pdata in (state.get("paused_applications") or {}).items()
+    ]
     return AgentTurnResponse(
         session_id=session_id,
         application_id=state.get("application_id") or f"APP-{uuid.uuid4().hex[:6].upper()}",
@@ -80,6 +88,10 @@ def _to_turn_response(session_id: str, state: dict[str, Any]) -> AgentTurnRespon
         security_blocked=bool(state.get("security_blocked", False)),
         security_reason=state.get("security_reason"),
         error_info=state.get("error_info"),
+        user_state=state.get("user_state"),
+        user_district=state.get("user_district"),
+        service_discovery_result=state.get("service_discovery_result"),
+        paused_applications_summary=paused_summary,
     )
 
 

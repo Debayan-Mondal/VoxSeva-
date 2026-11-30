@@ -12,19 +12,21 @@ from assistant import (
     detect_service_from_text,
     detect_user_language,
     extract_non_sensitive_entities,
+    extract_state_and_district,
     is_question_or_info_request,
     is_valid_email,
     normalize_spoken_email,
     redact_sensitive_from_text,
 )
 from backend.browser import load_sites, playwright_manager
-from backend.llm import format_speech_text, reason_with_langchain_llm
+from backend.llm import extract_field_with_llm, format_speech_text, reason_with_langchain_llm
 from backend.state import VoxSevaAgentState, get_sensitive_keys, get_sensitive_value
 from backend.tools import (
     analyse_form_requirements,
     ask_user,
     check_form_completion,
     clarify_user_response,
+    discover_indian_government_service,
     handle_user_correction,
     inspect_checkbox_options,
     inspect_dropdown_options,
@@ -196,6 +198,53 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
             "next_node": "handle_correction",
         }
 
+    # Priority 1.5: Mid-flow service switch / pause / resume
+    low_msg = raw_msg.lower()
+    if (decision and decision.intent == "resume_application") or any(
+        w in low_msg for w in ("resume ", "continue my previous", "go back to pension", "वापस आवेदन")
+    ):
+        return {
+            "application_id": app_id,
+            "preferred_language": pref_lang,
+            "conversation_history": history,
+            "current_intent": "resume_application",
+            "reply_source": source_tag,
+            "next_node": "save_and_resume_application",
+        }
+
+    is_switch = bool(decision and decision.intent in ("switch_or_pause_service", "service_discovery"))
+    if state.get("selected_service") and (
+        is_switch
+        or any(p in low_msg for p in ("before that", "complain about", "waterlogging", "other service", "another service", "इसके अलावा"))
+    ):
+        return {
+            "application_id": app_id,
+            "preferred_language": pref_lang,
+            "conversation_history": history,
+            "pending_discovery_problem": safe_msg,
+            "current_intent": "switch_or_pause_service",
+            "reply_source": source_tag,
+            "next_node": "save_and_resume_application",
+        }
+
+    # Priority 1.8: Pending location collection for India-wide service discovery
+    if state.get("pending_discovery_problem"):
+        st_name, dist_name = extract_state_and_district(raw_msg)
+        if decision and decision.user_state:
+            st_name = decision.user_state
+        if decision and decision.user_district:
+            dist_name = decision.user_district
+        return {
+            "application_id": app_id,
+            "preferred_language": pref_lang,
+            "conversation_history": history,
+            "user_state": st_name or state.get("user_state"),
+            "user_district": dist_name or state.get("user_district"),
+            "current_intent": "provide_location",
+            "reply_source": source_tag,
+            "next_node": "discover_unlisted_service",
+        }
+
     # Priority 2: Informational Q&A (3-level fallback)
     if (decision and decision.intent == "question") or is_question_or_info_request(raw_msg):
         ans, qa_src = answer_user_question(raw_msg, state.get("selected_service"), sites, history)
@@ -212,7 +261,7 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
     if pending_type == "email_confirm" and state.get("pending_email_candidate"):
         candidate = state["pending_email_candidate"]
         low = raw_msg.lower()
-        if any(w in low for w in ("yes", "yeah", "correct", "right", "ok", "okay", "हाँ", "सही", "ठीक", "হ্যাঁ")):
+        if any(w in low for w in ("yes", "yeah", "correct", "right", "ok", "okay", "हाँ", "सही", "ठीक")):
             collected = dict(state.get("collected_data", {}))
             collected["email"] = candidate
             return {
@@ -230,7 +279,7 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
                 ),
                 "next_node": "execute_form_action",
             }
-        if any(w in low for w in ("no", "nope", "wrong", "incorrect", "नहीं", "गलत", "না")):
+        if any(w in low for w in ("no", "nope", "wrong", "incorrect", "नहीं", "गलत")):
             return {
                 "application_id": app_id,
                 "preferred_language": pref_lang,
@@ -268,8 +317,8 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
     if pending_type == "checkbox" and pending_fk:
         low = raw_msg.lower()
         accepted = decision.checkbox_accepted if (decision and decision.checkbox_accepted is not None) else (
-            True if any(w in low for w in ("yes", "yeah", "confirm", "agree", "हाँ", "হ্যাঁ")) else
-            False if any(w in low for w in ("no", "nope", "disagree", "नहीं", "না")) else None
+            True if any(w in low for w in ("yes", "yeah", "confirm", "agree", "हाँ")) else
+            False if any(w in low for w in ("no", "nope", "disagree", "नहीं")) else None
         )
         if accepted is not None:
             decisions = dict(state.get("checkbox_decisions", {}))
@@ -304,18 +353,38 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
                 "next_node": "handle_dropdown",
             }
 
-    # Priority 5: Service identification if no service selected yet
+    # Priority 5: Service identification or India-wide discovery if no service selected yet
     if not state.get("selected_service"):
         svc = (decision.target_service if decision and decision.target_service in sites else None) or detect_service_from_text(raw_msg, sites)
+        st_name, dist_name = extract_state_and_district(raw_msg)
+        if decision and decision.user_state:
+            st_name = decision.user_state
+        if decision and decision.user_district:
+            dist_name = decision.user_district
+        if svc:
+            return {
+                "application_id": app_id,
+                "preferred_language": pref_lang,
+                "original_request": state.get("original_request") or safe_msg,
+                "conversation_history": history,
+                "selected_service": svc,
+                "user_state": st_name or state.get("user_state"),
+                "user_district": dist_name or state.get("user_district"),
+                "current_intent": "identify_service",
+                "reply_source": source_tag,
+                "next_node": "identify_service",
+            }
         return {
             "application_id": app_id,
             "preferred_language": pref_lang,
             "original_request": state.get("original_request") or safe_msg,
             "conversation_history": history,
-            "selected_service": svc,
-            "current_intent": "identify_service",
+            "pending_discovery_problem": safe_msg,
+            "user_state": st_name or state.get("user_state"),
+            "user_district": dist_name or state.get("user_district"),
+            "current_intent": "service_discovery",
             "reply_source": source_tag,
-            "next_node": "identify_service",
+            "next_node": "discover_unlisted_service",
         }
 
     # Priority 6: Spoken email normalization + confirmation before committing
@@ -353,23 +422,184 @@ async def understand_user_request(state: VoxSevaAgentState) -> dict[str, Any]:
             "next_node": "update_application_status",
         }
 
-    # Priority 7: Extract non-sensitive entities for ongoing collection
+    # Priority 7: Extract non-sensitive entities via structured LLM + deterministic fallback
     collected = dict(state.get("collected_data", {}))
+    orig_resps = dict(state.get("original_user_responses", {}))
+    if pending_fk:
+        orig_resps[pending_fk] = safe_msg
+
+    # Try structured LLM field extraction for the active pending field first
+    if pending_fk:
+        fmeta = next((f for f in schema if f["field_key"] == pending_fk), None)
+        if fmeta and not fmeta.get("sensitive"):
+            llm_ext = extract_field_with_llm(safe_msg, pending_fk, fmeta.get("label", pending_fk), history)
+            if llm_ext:
+                if llm_ext.needs_clarification or llm_ext.confidence == "low":
+                    clar_q = llm_ext.clarification_question or _msg(
+                        pref_lang,
+                        f"Could you clarify your {fmeta.get('label', pending_fk)}?",
+                        f"कृपया अपना {fmeta.get('label', pending_fk)} स्पष्ट करें?",
+                    )
+                    return {
+                        "application_id": app_id,
+                        "preferred_language": pref_lang,
+                        "conversation_history": history,
+                        "original_user_responses": orig_resps,
+                        "assistant_message": clar_q,
+                        "next_node": "update_application_status",
+                    }
+                if llm_ext.extracted_value:
+                    collected[pending_fk] = llm_ext.extracted_value.strip()
+
     if decision and decision.extracted_fields:
         for k, v in decision.extracted_fields.items():
             if v and not any(f["field_key"] == k and f.get("sensitive") for f in schema):
-                collected[k] = v
+                collected.setdefault(k, v.strip())
+
     regex_ext = extract_non_sensitive_entities(raw_msg, schema, pending_fk)
-    collected.update(regex_ext)
+    for k, v in regex_ext.items():
+        if k not in collected or k == pending_fk:
+            collected[k] = v
 
     return {
         "application_id": app_id,
         "preferred_language": pref_lang,
         "conversation_history": history,
         "collected_data": collected,
+        "original_user_responses": orig_resps,
         "current_intent": "provide_info",
         "reply_source": source_tag,
         "next_node": "execute_form_action",
+    }
+
+
+async def save_and_resume_application(state: VoxSevaAgentState) -> dict[str, Any]:
+    """Pause an ongoing application without losing collected fields, or resume a paused one."""
+    pref_lang = state.get("preferred_language") or state.get("language") or "English"
+    paused = dict(state.get("paused_applications", {}))
+    intent = state.get("current_intent")
+
+    if intent == "resume_application":
+        if not paused:
+            return {
+                "assistant_message": _msg(
+                    pref_lang,
+                    "There is no paused application to resume. How can I help you today?",
+                    "कोई रुका हुआ आवेदन नहीं है। आज मैं आपकी क्या मदद कर सकता हूँ?",
+                ),
+                "next_node": "update_application_status",
+            }
+        last_id, saved = paused.popitem()
+        return {
+            "application_id": last_id,
+            "selected_service": saved.get("selected_service"),
+            "detected_schema": saved.get("detected_schema", []),
+            "collected_data": saved.get("collected_data", {}),
+            "checkbox_decisions": saved.get("checkbox_decisions", {}),
+            "pending_field_key": saved.get("pending_field_key"),
+            "pending_input_type": saved.get("pending_input_type", "text"),
+            "application_state": saved.get("application_state", "Collecting Information"),
+            "paused_applications": paused,
+            "pending_discovery_problem": None,
+            "assistant_message": _msg(
+                pref_lang,
+                f"Resuming your {saved.get('selected_service')} application ({last_id}). ",
+                f"आपका {saved.get('selected_service')} आवेदन ({last_id}) फिर से शुरू कर रहे हैं। ",
+            ),
+            "next_node": "determine_next_action",
+        }
+
+    # Save current active application before switching
+    cur_svc = state.get("selected_service")
+    cur_id = state.get("application_id")
+    if cur_svc and cur_id:
+        paused[cur_id] = {
+            "selected_service": cur_svc,
+            "detected_schema": state.get("detected_schema", []),
+            "collected_data": state.get("collected_data", {}),
+            "checkbox_decisions": state.get("checkbox_decisions", {}),
+            "pending_field_key": state.get("pending_field_key"),
+            "pending_input_type": state.get("pending_input_type", "text"),
+            "application_state": state.get("application_state", "Collecting Information"),
+        }
+    return {
+        "paused_applications": paused,
+        "selected_service": None,
+        "detected_schema": [],
+        "collected_data": {},
+        "pending_field_key": None,
+        "pending_input_type": "text",
+        "next_node": "discover_unlisted_service",
+    }
+
+
+async def discover_unlisted_service(state: VoxSevaAgentState) -> dict[str, Any]:
+    """Handle India-wide government service discovery, asking for state/location when needed."""
+    pref_lang = state.get("preferred_language") or state.get("language") or "English"
+    problem = state.get("pending_discovery_problem") or state.get("latest_user_message", "")
+    user_state = state.get("user_state")
+    user_district = state.get("user_district")
+
+    if not user_state:
+        return {
+            "application_state": "Awaiting User Input",
+            "pending_input_type": "text",
+            "assistant_message": _msg(
+                pref_lang,
+                "I can help you find the right government portal or complaint channel. Which state are you from? (You can also mention your city or district.)",
+                "मैं आपको सही सरकारी पोर्टल या शिकायत चैनल खोजने में मदद कर सकता हूँ। आप किस राज्य से हैं? (आप अपना शहर या जिला भी बता सकते हैं।)",
+            ),
+            "next_node": "update_application_status",
+        }
+
+    discovery = discover_indian_government_service.invoke(
+        {
+            "problem_description": problem,
+            "state": user_state,
+            "district_or_city": user_district,
+        }
+    )
+
+    direct_key = discovery.get("direct_portal_key")
+    helpline = f" Helpline: {discovery['official_helpline']}." if discovery.get("official_helpline") else ""
+    paused_note = (
+        _msg(
+            pref_lang,
+            " Your previous application is saved—say 'resume' anytime to continue it.",
+            " आपका पिछला आवेदन सुरक्षित है—जारी रखने के लिए कभी भी 'resume' बोलें।",
+        )
+        if state.get("paused_applications")
+        else ""
+    )
+
+    if direct_key:
+        return {
+            "selected_service": direct_key,
+            "pending_discovery_problem": None,
+            "service_discovery_result": discovery,
+            "application_state": "Collecting Information",
+            "next_node": "inspect_website",
+        }
+
+    msg = _msg(
+        pref_lang,
+        (
+            f"For '{problem}' in {user_state}"
+            f"{f' ({user_district})' if user_district else ''}, this is handled by **{discovery['responsible_department']}** "
+            f"({discovery['government_level']} level). Verified portal: {discovery['official_portal_name']} ({discovery['verified_official_url']})."
+            f"{helpline} {discovery['guidance']}{paused_note}"
+        ),
+        (
+            f"{user_state} में '{problem}' के लिए संबंधित विभाग **{discovery['responsible_department']}** ({discovery['government_level']}) है। "
+            f"सत्यापित पोर्टल: {discovery['official_portal_name']} ({discovery['verified_official_url']})।{helpline} {paused_note}"
+        ),
+    )
+    return {
+        "pending_discovery_problem": None,
+        "service_discovery_result": discovery,
+        "assistant_message": msg,
+        "reply_source": discovery.get("verification_status", "India Service Directory"),
+        "next_node": "update_application_status",
     }
 
 
@@ -728,6 +958,8 @@ def _route_next(state: VoxSevaAgentState) -> str:
 def build_voxseva_graph():
     builder = StateGraph(VoxSevaAgentState)
     builder.add_node("understand_user_request", understand_user_request)
+    builder.add_node("save_and_resume_application", save_and_resume_application)
+    builder.add_node("discover_unlisted_service", discover_unlisted_service)
     builder.add_node("identify_service", identify_service)
     builder.add_node("inspect_website", inspect_website_node)
     builder.add_node("analyse_form", analyse_form)
@@ -742,6 +974,8 @@ def build_voxseva_graph():
 
     builder.add_edge(START, "understand_user_request")
     builder.add_conditional_edges("understand_user_request", _route_next)
+    builder.add_conditional_edges("save_and_resume_application", _route_next)
+    builder.add_conditional_edges("discover_unlisted_service", _route_next)
     builder.add_conditional_edges("identify_service", _route_next)
     builder.add_conditional_edges("inspect_website", _route_next)
     builder.add_conditional_edges("analyse_form", _route_next)

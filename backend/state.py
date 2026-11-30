@@ -97,6 +97,10 @@ class AgentTurnResponse(BaseModel):
     security_blocked: bool = False
     security_reason: str | None = None
     error_info: str | None = None
+    user_state: str | None = None
+    user_district: str | None = None
+    service_discovery_result: dict[str, Any] | None = None
+    paused_applications_summary: list[dict[str, str]] = Field(default_factory=list)
 
 
 class VoxSevaAgentState(TypedDict, total=False):
@@ -145,6 +149,12 @@ class VoxSevaAgentState(TypedDict, total=False):
     last_schema_signature: str
     unchanged_loop_count: int
     verified_field_values: dict[str, str]
+    user_state: str | None
+    user_district: str | None
+    pending_discovery_problem: str | None
+    service_discovery_result: dict[str, Any] | None
+    paused_applications: dict[str, dict[str, Any]]
+    original_user_responses: dict[str, str]
     reply_source: str
     next_node: str
     iteration_count: int

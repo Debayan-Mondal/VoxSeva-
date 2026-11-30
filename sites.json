@@ -3,7 +3,7 @@
     "name": "Old Age Pension (DemoQA)",
     "url": "https://demoqa.com/automation-practice-form",
     "official_url": "https://nsap.nic.in/",
-    "keywords": ["pension", "old age", "vriddha", "पेंशन", "वृद्धावस्था", "বার্ধক্য ভাতা", "পেনশন", "pension chahiye"],
+    "keywords": ["pension", "old age", "vriddha", "पेंशन", "वृद्धावस्था", "pension chahiye"],
     "automation_permitted": true,
     "simulated_portal": true,
     "description": "National / State Old Age Pension assistance form (demo portal)."
@@ -12,7 +12,7 @@
     "name": "Civic Grievance (DemoQA Text Box)",
     "url": "https://demoqa.com/text-box",
     "official_url": "https://pgportal.gov.in/",
-    "keywords": ["complaint", "grievance", "streetlight", "garbage", "water", "road", "शिकायत", "অভিযোগ"],
+    "keywords": ["complaint", "grievance", "streetlight", "garbage", "शिकायत"],
     "automation_permitted": true,
     "simulated_portal": true,
     "description": "Civic infrastructure and municipal grievance portal (demo portal)."

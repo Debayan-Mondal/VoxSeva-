@@ -1,13 +1,30 @@
 import datetime
+import json
 import re
 import uuid
+from pathlib import Path
 from typing import Any
 
 from langchain_core.tools import tool
 
 from assistant import mask_sensitive_value, validate_sensitive_value
 from backend.browser import load_sites, playwright_manager
+from backend.llm import discover_unlisted_service_with_llm
 from backend.state import get_sensitive_keys, get_sensitive_value
+
+INDIA_SERVICES_PATH = Path(__file__).resolve().parent.parent / "india_services.json"
+_DISCOVERY_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def load_india_services() -> dict[str, Any]:
+    if not INDIA_SERVICES_PATH.exists():
+        return {}
+    try:
+        with INDIA_SERVICES_PATH.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -346,6 +363,112 @@ async def submit_application(
     }
 
 
+@tool
+def discover_indian_government_service(
+    problem_description: str,
+    state: str | None = None,
+    district_or_city: str | None = None,
+    service_category: str | None = None,
+) -> dict[str, Any]:
+    """
+    Discover the right Indian government department, state/municipal or national portal,
+    and verified official URL/helpline for any citizen problem or unlisted service.
+    Never invents URLs or helpline numbers.
+    """
+    cache_key = f"{problem_description.strip().lower()}|{(state or '').lower()}|{(district_or_city or '').lower()}"
+    if cache_key in _DISCOVERY_CACHE:
+        return _DISCOVERY_CACHE[cache_key]
+
+    directory = load_india_services()
+    categories = directory.get("categories", {})
+    state_portals = directory.get("state_portals", {})
+    national_portals = directory.get("national_portals", {})
+
+    prob_low = problem_description.lower()
+    matched_entry = None
+    matched_cat = service_category
+    best_score = 0
+
+    for cat_name, items in categories.items():
+        for item in items:
+            score = sum(1 for kw in item.get("keywords", []) if kw.lower() in prob_low)
+            if score > best_score:
+                best_score = score
+                matched_entry = item
+                matched_cat = cat_name.replace("_", " ").title()
+
+    state_key = (state or "").strip().lower()
+    city_key = (district_or_city or "").strip().lower()
+    state_info = state_portals.get(state_key, {}).get("general_portal", {}) if state_key else {}
+    municipal_info = state_info.get("municipal_examples", {}).get(city_key, {}) if city_key and state_info else {}
+
+    # Determine official URL & portal name from verified directory only
+    state_specific_available = False
+    portal_name = national_portals.get("cpgrams", {}).get("name", "CPGRAMS (pgportal.gov.in)")
+    verified_url = national_portals.get("cpgrams", {}).get("url", "https://pgportal.gov.in/")
+    verification_status = "Verified National Portal"
+
+    if municipal_info:
+        state_specific_available = True
+        portal_name = municipal_info.get("name", portal_name)
+        verified_url = municipal_info.get("url", verified_url)
+        verification_status = "Verified Municipal Portal"
+    elif state_info:
+        state_specific_available = True
+        is_civic = matched_cat and "civic" in matched_cat.lower()
+        portal_name = state_info.get("name", portal_name)
+        verified_url = state_info.get("grievance_url" if is_civic else "url", state_info.get("url", verified_url))
+        verification_status = "Verified State Portal"
+    elif matched_entry and matched_entry.get("national_url"):
+        portal_name = matched_entry.get("name", portal_name)
+        verified_url = matched_entry["national_url"]
+        verification_status = "Verified National Portal"
+
+    # Level 3: Gemini reasoning for unlisted problems (cannot invent URLs/helplines)
+    if matched_entry is None:
+        llm_info = discover_unlisted_service_with_llm(problem_description, state, district_or_city)
+        if llm_info:
+            res = {
+                "problem_description": problem_description,
+                "service_category": llm_info.get("service_category", matched_cat or "Citizen Services"),
+                "responsible_department": llm_info.get("responsible_department", "Relevant State / Municipal Authority"),
+                "government_level": llm_info.get("government_level", "State" if state else "Central"),
+                "state_specific_available": state_specific_available,
+                "official_portal_name": portal_name,
+                "verified_official_url": verified_url,
+                "official_helpline": None,
+                "direct_form_filling_supported": False,
+                "manual_completion_required": True,
+                "verification_status": f"{verification_status} + AI Department Guidance",
+                "guidance": llm_info.get("guidance", f"Please submit your request via {verified_url}."),
+            }
+            _DISCOVERY_CACHE[cache_key] = res
+            return res
+
+    direct_key = matched_entry.get("direct_portal_key") if matched_entry else None
+    res = {
+        "problem_description": problem_description,
+        "service_category": matched_cat or "Citizen Services",
+        "responsible_department": (matched_entry or {}).get("department", "Relevant Government / Municipal Department"),
+        "government_level": (matched_entry or {}).get("level", "State / Central"),
+        "state_specific_available": state_specific_available,
+        "official_portal_name": portal_name,
+        "verified_official_url": verified_url,
+        "official_helpline": (matched_entry or {}).get("helpline"),
+        "direct_form_filling_supported": bool(direct_key),
+        "direct_portal_key": direct_key,
+        "manual_completion_required": not bool(direct_key),
+        "verification_status": verification_status,
+        "guidance": (
+            f"You can use VoxSeva's supported demo form ({direct_key}) or visit the verified official portal: {verified_url}"
+            if direct_key
+            else f"VoxSeva cannot auto-submit to this external portal. Please visit the verified official portal: {verified_url}"
+        ),
+    }
+    _DISCOVERY_CACHE[cache_key] = res
+    return res
+
+
 ALL_VOXSEVA_TOOLS = [
     inspect_website,
     extract_form_fields,
@@ -364,5 +487,6 @@ ALL_VOXSEVA_TOOLS = [
     validate_application_data,
     check_form_completion,
     prepare_application_review,
+    discover_indian_government_service,
     submit_application,
 ]

@@ -99,17 +99,17 @@ def mask_sensitive_value(field_key: str, value: str) -> str:
 def detect_control_command(text: str) -> str | None:
     """Detect conversational voice control commands."""
     t = text.strip().lower()
-    if any(p in t for p in ("stop speaking", "be quiet", "chup", "থামুন", "রুকো")):
+    if any(p in t for p in ("stop speaking", "be quiet", "chup", "रुकें", "चुप")):
         return "stop_speaking"
-    if t in ("repeat", "say again", "pardon", "dobara bolo", "আবার বলুন"):
+    if t in ("repeat", "say again", "pardon", "dobara bolo", "दोबारा बोलो"):
         return "repeat"
-    if any(p in t for p in ("speak slowly", "slow down", "dheere bolo", "আস্তে বলুন")):
+    if any(p in t for p in ("speak slowly", "slow down", "dheere bolo", "धीरे बोलो")):
         return "speak_slowly"
-    if any(p in t for p in ("go back", "previous question", "peeche jao", "আগের প্রশ্ন")):
+    if any(p in t for p in ("go back", "previous question", "peeche jao", "पीछे जाओ")):
         return "go_back"
-    if t in ("help", "madad", "সাহায্য"):
+    if t in ("help", "madad", "मदद"):
         return "help"
-    if any(p in t for p in ("yes, submit", "yes submit", "confirm and submit", "submit now", "हाँ, जमा करें", "হ্যাঁ, জমা দিন")):
+    if any(p in t for p in ("yes, submit", "yes submit", "confirm and submit", "submit now", "हाँ, जमा करें")):
         return "confirm_submit"
     return None
 
@@ -138,9 +138,9 @@ def is_question_or_info_request(text: str) -> bool:
         "kya ",
         "kaun ",
         "kaise ",
-        "কি ",
-        "কেন ",
-        "কিভাবে ",
+        "क्या ",
+        "कौन ",
+        "कैसे ",
     )
     return any(t.startswith(s) or f" {s}" in t for s in starters)
 
@@ -262,16 +262,50 @@ def answer_user_question(
 
 
 def detect_user_language(text: str, current_lang: str = "English") -> str:
-    """Detect user's preferred language from Devanagari, Bengali, or Hinglish cues."""
+    """Detect user's preferred language between English and Hindi (Devanagari / Hinglish)."""
     if re.search(r"[\u0900-\u097F]", text):
         return "हिन्दी"
-    if re.search(r"[\u0980-\u09FF]", text):
-        return "বাংলা"
     hinglish_cues = ("mujhe", "mera", "meri", "kar do", "chahiye", "hai", "hain", "nahi", "galat", "badalna", "pata", "naam")
     low = text.lower()
     if sum(1 for c in hinglish_cues if re.search(rf"\b{re.escape(c)}\b", low)) >= 2:
         return "हिन्दी"
-    return current_lang
+    return "English" if current_lang not in ("English", "हिन्दी") else current_lang
+
+
+INDIAN_STATES_AND_UTS = (
+    "andhra pradesh", "arunachal pradesh", "assam", "bihar", "chhattisgarh", "goa",
+    "gujarat", "haryana", "himachal pradesh", "jharkhand", "karnataka", "kerala",
+    "madhya pradesh", "maharashtra", "manipur", "meghalaya", "mizoram", "nagaland",
+    "odisha", "punjab", "rajasthan", "sikkim", "tamil nadu", "telangana", "tripura",
+    "uttar pradesh", "uttarakhand", "west bengal", "delhi", "jammu and kashmir",
+    "ladakh", "chandigarh", "puducherry", "andaman and nicobar", "lakshadweep",
+)
+
+
+def extract_state_and_district(text: str) -> tuple[str | None, str | None]:
+    """Extract Indian state/UT and district/city if mentioned naturally."""
+    low = text.lower()
+    found_state = None
+    for st_name in sorted(INDIAN_STATES_AND_UTS, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(st_name)}\b", low):
+            found_state = st_name.title()
+            break
+
+    found_district = None
+    m = re.search(
+        r"(?:district\s*(?:is|:)?|city\s*(?:is|:)?|municipality\s*(?:is|:)?|mera district|मेरा जिला|जिला)\s*([^\n,.;।]+?)(?=\s+(?:hai|है|in)\b|[,.;।]|$)",
+        text,
+        re.IGNORECASE,
+    )
+    if m:
+        found_district = m.group(1).strip(" .।,")
+    elif found_state and "," in text:
+        parts = [p.strip(" .।") for p in text.split(",") if p.strip()]
+        for p in parts:
+            if p.lower() != found_state.lower() and len(p) <= 35:
+                found_district = p
+                break
+    return found_state, found_district
 
 
 def is_valid_email(email: str) -> bool:
@@ -353,7 +387,7 @@ def detect_service_from_text(text: str, sites: dict[str, Any]) -> str | None:
 
 
 def detect_correction_intent(text: str, schema: list[dict[str, Any]]) -> tuple[bool, str | None]:
-    """Detect if the user wants to correct/edit a previously entered field (English, Hindi, Hinglish, Bengali)."""
+    """Detect if the user wants to correct/edit a previously entered field (English, Hindi, Hinglish)."""
     t = text.lower()
     correction_triggers = (
         "change",
@@ -373,27 +407,24 @@ def detect_correction_intent(text: str, schema: list[dict[str, Any]]) -> tuple[b
         "अपडेट",
         "गलत",
         "सुधार",
-        "সঠিক",
-        "ভুল",
-        "পরিবর্তন",
     )
     if not any(tr in t for tr in correction_triggers):
         return False, None
 
     field_aliases = {
-        "mobile": ("phone", "mobile", "number", "मोबाइल", "फोन", "মোবাইল"),
-        "aadhaar": ("aadhaar", "aadhar", "आधार", "আধার"),
+        "mobile": ("phone", "mobile", "number", "मोबाइल", "फोन"),
+        "aadhaar": ("aadhaar", "aadhar", "आधार"),
         "pan": ("pan", "पैन"),
         "bank_account": ("bank", "account", "बैंक", "खाता"),
         "ifsc": ("ifsc",),
-        "age": ("age", "उम्र", "साल", "आयु", "বয়স"),
-        "state": ("state", "राज्य", "রাজ্য"),
-        "district": ("district", "जिला", "ज़िला", "জেলা"),
-        "current_address": ("address", "pata", "पता", "ঠিকানা"),
-        "email": ("email", "e-mail", "mail", "ईमेल", "ইমেইল"),
-        "full_name": ("name", "naam", "नाम", "নাম"),
+        "age": ("age", "उम्र", "साल", "आयु"),
+        "state": ("state", "राज्य"),
+        "district": ("district", "जिला", "ज़िला"),
+        "current_address": ("address", "pata", "पता"),
+        "email": ("email", "e-mail", "mail", "ईमेल"),
+        "full_name": ("name", "naam", "नाम"),
         "first_name": ("first name", "पहला नाम", "प्रथम नाम"),
-        "last_name": ("last name", "surname", "अंतिम नाम", "उपनाम"),
+        "last_name": ("last name", "surname", "family name", "अंतिम नाम", "उपनाम"),
     }
     available_keys = {f["field_key"] for f in schema}
     for key, aliases in field_aliases.items():
@@ -454,36 +485,59 @@ def extract_non_sensitive_entities(
         if m:
             extracted["district"] = m.group(1).strip()
 
-    # Name
-    name_patterns = [
-        r"(?:my name is|name is|i am|name\s*:)\s*([^\n,.;।]+?)(?=\s+(?:hai|and|aur|mobile|phone|email|address|at|age|state|district)\b|[,.;।]|$)",
-        r"(?:mera naam|मेरा नाम|naam|नाम)\s*[:\-]?\s*([^\n,.;।]+?)(?=\s+(?:hai|हूँ|है|mobile|मोबाइल|email|address|पता)\b|[,.;।]|$)",
-        r"(?:আমার নাম|নাম)\s*[:\-]?\s*([^\n,.;।]+?)(?=\s+(?:মোবাইল|ইমেইল|ঠিকানা|mobile|address|email)\b|[,.;।]|$)",
-    ]
-    for pat in name_patterns:
-        m = re.search(pat, normalized, flags=re.IGNORECASE | re.UNICODE)
-        if m:
-            full = m.group(1).strip(" :-,.")
-            if full and not full.isdigit():
-                if "full_name" in schema_by_key:
-                    extracted["full_name"] = full
-                else:
-                    parts = full.split()
-                    if "first_name" in schema_by_key and parts:
-                        extracted["first_name"] = parts[0]
-                    if "last_name" in schema_by_key and len(parts) > 1:
-                        extracted["last_name"] = " ".join(parts[1:])
-                break
+    # Name (handles 'My first name is Rahul', 'You can call me Rahul', 'My surname is Kundu', 'The family name is Kundu', etc.)
+    first_pat = re.search(
+        r"(?:my\s+first\s+name\s+is|first\s+name\s+is|you\s+can\s+call\s+me|call\s+me)\s+([^\n,.;।]+?)(?=[,.;।]|$)",
+        normalized,
+        re.IGNORECASE,
+    )
+    last_pat = re.search(
+        r"(?:my\s+(?:last\s+name|surname|family\s+name)\s+is|(?:the\s+)?(?:last\s+name|surname|family\s+name)\s+is)\s+([^\n,.;।]+?)(?=[,.;।]|$)",
+        normalized,
+        re.IGNORECASE,
+    )
+    if first_pat and "first_name" in schema_by_key:
+        val = first_pat.group(1).strip(" :-,.")
+        if val and not val.isdigit():
+            extracted["first_name"] = val
+    if last_pat and "last_name" in schema_by_key:
+        val = last_pat.group(1).strip(" :-,.")
+        if val and not val.isdigit():
+            extracted["last_name"] = val
+
+    if "first_name" not in extracted and "last_name" not in extracted:
+        name_patterns = [
+            r"(?:my name is|name is|i am|it's|its|name\s*:)\s*([^\n,.;।]+?)(?=\s+(?:hai|and|aur|mobile|phone|email|address|at|age|state|district)\b|[,.;।]|$)",
+            r"(?:mera naam|मेरा नाम|naam|नाम)\s*[:\-]?\s*([^\n,.;।]+?)(?=\s+(?:hai|हूँ|है|mobile|मोबाइल|email|address|पता)\b|[,.;।]|$)",
+        ]
+        for pat in name_patterns:
+            m = re.search(pat, normalized, flags=re.IGNORECASE | re.UNICODE)
+            if m:
+                full = m.group(1).strip(" :-,.")
+                if full and not full.isdigit():
+                    if current_field == "first_name" and "first_name" in schema_by_key:
+                        extracted["first_name"] = full.split()[0]
+                    elif current_field == "last_name" and "last_name" in schema_by_key:
+                        extracted["last_name"] = full
+                    elif "full_name" in schema_by_key:
+                        extracted["full_name"] = full
+                    else:
+                        parts = full.split()
+                        if "first_name" in schema_by_key and parts:
+                            extracted["first_name"] = parts[0]
+                        if "last_name" in schema_by_key and len(parts) > 1:
+                            extracted["last_name"] = " ".join(parts[1:])
+                    break
 
     # Address
     if "current_address" in schema_by_key:
-        m = re.search(r"(?:current address|address|pata|पता|ঠিকানা)\s*(?:is|hai|হল|:)?\s*([^\n.;।]+)", normalized, re.IGNORECASE)
+        m = re.search(r"(?:current address|address|pata|पता)\s*(?:is|hai|है|:)?\s*([^\n.;।]+)", normalized, re.IGNORECASE)
         if m:
             addr = m.group(1).strip(" :-,.")
             if addr:
                 extracted["current_address"] = addr
 
-    # Direct answer to the currently asked non-sensitive question
+    # Direct answer to the currently asked non-sensitive question (strip conversational wrappers cleanly)
     if (
         current_field
         and current_field in schema_by_key
@@ -491,16 +545,18 @@ def extract_non_sensitive_entities(
         and current_field not in extracted
         and len(normalized) <= 120
     ):
-        clean_val = re.sub(r"^(?:it is|its|it's|my \w+ is|i live in|i am)\s+", "", normalized, flags=re.IGNORECASE).strip(" .।")
+        clean_val = re.sub(
+            r"^(?:it\s+is|its|it's|you\s+can\s+call\s+me|call\s+me|my\s+(?:first\s+name|last\s+name|surname|family\s+name|name|age|state|district|address)\s+is|(?:the\s+)?family\s+name\s+is|i\s+live\s+in|i\s+am\s+from|i\s+am|mera\s+\w+\s+hai|मेरा\s+\S+\s*)\s*",
+            "",
+            normalized,
+            flags=re.IGNORECASE,
+        ).strip(" .।,")
+        clean_val = re.sub(r"\s+(?:hai|है|हूँ)\s*$", "", clean_val, flags=re.IGNORECASE).strip(" .।,")
         if clean_val:
             if current_field == "age":
                 age_num = re.search(r"\b(\d{1,3})\b", clean_val)
                 if age_num:
                     extracted["age"] = age_num.group(1)
-            elif current_field in ("first_name", "last_name") and " " in clean_val and "last_name" in schema_by_key:
-                parts = clean_val.split()
-                extracted["first_name"] = parts[0]
-                extracted["last_name"] = " ".join(parts[1:])
             else:
                 extracted[current_field] = clean_val
 
